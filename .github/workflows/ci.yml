@@ -123,7 +123,17 @@ jobs:
         if: runner.os == 'Windows'
         env:
           FREEFALL_WINDOWS_E2E: "1"
-        run: rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- --test-threads=1 --nocapture
+        # One process per test, as the client runs: win::init and win::backends
+        # once per process (src/lib.rs). Building them a second time in one
+        # process is not supported yet.
+        run: |
+          e2e() { rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path clients/Cargo.toml -p freefall-windows --test e2e_windows -- "$@"; }
+          tests=$(e2e --list --format terse | sed -n 's/: test$//p')
+          [ -n "$tests" ] || { echo "no e2e tests listed"; exit 1; }
+          for t in $tests; do
+            echo "== $t"
+            e2e --exact "$t" --test-threads=1 --nocapture
+          done
 
   # The Linux client's real backends against a virtual display, and the
   # AppImage build (never uploaded). Linux only, so no make target.
