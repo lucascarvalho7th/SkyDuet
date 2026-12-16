@@ -216,10 +216,11 @@ ci-types: tools-python venv
 # The protocol schema is valid JSON Schema and every example in it validates,
 # and the brain's frames match it (tests/test_protocol_spec.py).
 ci-schema: venv
+	@mkdir -p .scratch  # --basetemp's parent: a fresh checkout has no .scratch yet
 	$(PY) -m pytest $(PYTEST_ARGS) tests/test_protocol_spec.py
 
 ci-python: venv
-	@mkdir -p .scratch/coverage
+	@mkdir -p .scratch/coverage  # also --basetemp's parent (.scratch)
 	$(PY) -m coverage run -m pytest $(PYTEST_ARGS)
 	@echo "line coverage (%), floor $(COV_FAIL_UNDER):"
 	$(PY) -m coverage report --format=total --fail-under=$(COV_FAIL_UNDER)

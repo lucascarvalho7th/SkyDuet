@@ -52,9 +52,17 @@ def crop_png(frame, a):
     return dict(png=base64.b64encode(buf.getvalue()).decode("ascii"), width=crop.width, height=crop.height)
 
 
+# Coordinate lines that post no input and read the turn's own frame (the
+# brain crops inspect's zoom from it before the client runs the line): a
+# screen that changed since cannot make them act on the wrong thing.
+READS_ITS_FRAME = frozenset({"inspect"})
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
+    if cmd.verb in READS_ITS_FRAME:
+        return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
         return False
@@ -109,6 +117,7 @@ class WireGate(SafetyGate):
         )
 
         self.held = session.held
+        self.line = session.typed_line
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -466,10 +475,11 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
-        if error and cmd.verb in draw.ALL_DRAW_VERBS:
+        if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
-            # many on screen, drawing paused): the model gets the feedback
-            # line, nothing was acted on, the run goes on.
+            # many on screen, drawing paused), or an inspect the client failed:
+            # the model gets the feedback line, nothing was acted on, the run
+            # goes on. Interrupting here dropped the turn's `done` (public #938).
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None
@@ -540,17 +550,18 @@ class SessionBrain(Brain):
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
-        try:
-            for i, cmd in enumerate(commands, 1):
-                t = self.clock.now()
-                await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
-                last = self.timings[-1].extra
-                if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
-                    break
-        finally:
-            # MCP act, Live act and Insert end here, and the caller then goes
-            # back to Listening: never leave the mouse button down.
-            await self._let_go_bounded("direct commands ended")
+        with self.acting():
+            try:
+                for i, cmd in enumerate(commands, 1):
+                    t = self.clock.now()
+                    await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
+                    last = self.timings[-1].extra
+                    if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
+                        break
+            finally:
+                # MCP act, Live act and Insert end here, and the caller then goes
+                # back to Listening: never leave the mouse button down.
+                await self._let_go_bounded("direct commands ended")
         return self.confirmed
 
     async def _release_after_stalled_move(self):

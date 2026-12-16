@@ -108,8 +108,28 @@ above are fully tested on macOS.
 `packaging/build-msi.ps1` builds `Freefall-<version>-x64.msi` (WiX 5, pinned):
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
-script), the brain and its dependencies next to it, and `freefall-brain.cmd`
-to start it on loopback.
+script), the brain and its dependencies next to it, `freefall-brain.cmd`
+to start it on loopback, and `freefall.cmd`, the Start menu entry.
+
+- **What a user sees.** The installer shows the license, its progress and a
+  last page that says where Freefall was installed and that it is in the
+  Start menu (WiX's UI extension, pinned to the WiX version). The Start menu
+  entry "Freefall" (all users) runs `freefall.cmd`. It first says that the
+  Windows preview plans each task and shows what it would do, and does not
+  click or type yet. It starts the brain in its own minimized window through
+  `freefall-brain.cmd`, unless a brain already answers. It waits up to a
+  minute for the connection check to pass (`freefall-windows --fake` with no
+  task: fake backends, so the check installs no input hooks and captures no
+  screen), then asks for tasks and runs each one with `freefall-windows` in
+  dry-run. `cmd.exe` runs both launchers, so no new program ships for them;
+  the build writes them with CRLF line ends. Apps and features lists Freefall
+  with links to the project and its issues, and removes it.
+- **Install check.** The `msi` CI job and the release job run
+  `packaging/check-msi.ps1` on the runner after the build. It installs the
+  MSI silently and checks the Apps and features entry (name, version,
+  publisher, uninstall command), the Start menu entry and its target, the
+  installed files, and that the installed brain imports. Then it uninstalls
+  and checks that the entry, the Start menu entry and the folder are gone.
 
 - **Signed Python.** Windows Smart App Control, which runs only signed or
   reputable code, blocked the unsigned `_asyncio.pyd` and `_overlapped.pyd` of
@@ -136,6 +156,15 @@ to start it on loopback.
   its `Lib\site-packages` through a throwaway build venv, and the brain itself
   is built offline (`--no-build-isolation --no-index`) with the locked
   setuptools.
+- **Only what the brain runs,** as the macOS DMG does (`PRUNE_SITE` in
+  `scripts/dmg_brain.py`). setuptools is left out after the build: its
+  unsigned launchers would ship, and its `distutils-precedence.pth` would run
+  at every brain start. Of pywin32 only what mcp imports stays: `pywintypes`,
+  `win32api`, `win32con` and `win32job` (with `_win32sysloader` and the
+  pywintypes DLL). Pythonwin, COM, ISAPI, the service host, the demos, tests,
+  headers and the other extension modules are left out. The build, and the
+  install check on the installed copy, import these modules and fail if they
+  do not load.
 - **Still unsigned:** the client and the compiled parts of some dependency
   wheels (cffi, cryptography, msgpack, pillow, pydantic-core, pywin32,
   rpds-py, websockets). The build prints them; Smart App Control judges those

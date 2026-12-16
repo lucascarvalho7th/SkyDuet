@@ -89,6 +89,16 @@ GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_c
 
 
 @pytest.fixture(autouse=True)
+def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """A live brain takes the acting lock (safety/acting.py): each test gets
+    its own, never the one in the real home folder."""
+    from freefall.safety import acting
+
+    path = tmp_path_factory.mktemp("acting") / acting.FILE_NAME
+    monkeypatch.setattr(acting, "lock_path", lambda: path)
+
+
+@pytest.fixture(autouse=True)
 def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     import brain_host
 
@@ -117,7 +127,11 @@ def _tests_do_not_depend_on_the_host(request: pytest.FixtureRequest, monkeypatch
         # everywhere.
         if getattr(self, "_test_platformless", False) and not brain_host.pinned():
             mac = always_asks(keys, gate.CONFIRM_COMBOS, gate.SEND_COMBOS)
-            pc = always_asks(keys, gate.CONFIRM_COMBOS + gate.WINDOWS_CONFIRM_COMBOS, gate.WINDOWS_SEND_COMBOS)
+            pc = always_asks(
+                keys,
+                gate.CONFIRM_COMBOS + gate.WINDOWS_CONFIRM_COMBOS,
+                gate.WINDOWS_SEND_COMBOS + gate.WINDOWS_SYSTEM_COMBOS,
+            )
             if mac != pc:
                 problems.append(
                     f"a SafetyGate without a platform checks {'+'.join(sorted(keys))}, which asks on one OS "

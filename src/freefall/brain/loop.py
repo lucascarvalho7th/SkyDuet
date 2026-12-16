@@ -13,11 +13,13 @@ import asyncio
 import re
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Callable, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
+from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
@@ -43,6 +45,7 @@ from ..open_links import SCHEME
 from ..providers.base import Message, Provider
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
+from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
@@ -66,6 +69,26 @@ RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({3
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
+# A keyboard line after a terminal confirmation whose target app could not be
+# brought back to the front (issue #236): refused, nothing typed.
+TARGET_NOT_IN_FRONT = "target app is not in front; nothing was typed"
+# After an approved click while a refocus is due: how long to wait for the
+# app it brings forward to read back as frontmost (_retarget).
+RETARGET_WAIT_S = 0.5
+# Apps a pending click is never typed into, without asking (lower case):
+# password, authorization and Touch ID sheets, Gatekeeper and other system
+# dialogs, notification alerts. CoreServicesUIAgent's real id is
+# com.apple.coreservices.uiagent; both spellings are listed.
+ADOPT_NEVER = frozenset(
+    {
+        "com.apple.securityagent",
+        "com.apple.coreservicesuiagent",
+        "com.apple.coreservices.uiagent",
+        "com.apple.usernotificationcenter",
+        "com.apple.localauthentication.uiagent",
+    }
+)
+RETARGET_POLL_S = 0.05
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -86,6 +109,15 @@ def moves_focus(cmd: Command) -> bool:
     # Every press but plain modifiers: arrows move through a list or a
     # dialog's buttons, Escape closes a sheet, Cmd+N opens a window.
     return v == "press" and not set(a["keys"]) <= MODIFIER_KEYS
+
+
+def sends_keys(cmd: Command) -> bool:
+    """A line whose input goes to the app with keyboard focus: type, press
+    (key combos included), `type #N`, `press #N` and holding a key. A release
+    is left out: letting go must always work."""
+    if cmd.verb in ("type", "press", "el_type", "el_press"):
+        return True
+    return cmd.verb == "hold" and cmd.args.get("key") != "mouse"
 
 
 @dataclass
@@ -253,8 +285,27 @@ class Brain:
         pointer=None,
         elements=None,
         app_notes=None,
+        front_app: FrontApp | None = None,
     ):
         self.provider = provider
+        # Reads and activates the frontmost app (act/focus.py); the CLI sets
+        # it in live mode. None: keyboard lines are never refocused.
+        self.front_app = front_app
+        # Issue #236. When a terminal confirmation opens, the app in front
+        # (the target) is recorded; when it closes, the app the user answered
+        # in. An approved click after it records the app it brought forward
+        # (`_retarget`). Until a keyboard line has been refocused,
+        # `_refocus_due` is set.
+        self._refocus_due = False
+        self._refocus_target: int | None = None
+        self._answered_in: int | None = None
+        # The target this line was refocused to; re-read right before the send.
+        self._send_to: int | None = None
+        # An approved click left the app the user answered in (the terminal)
+        # in front for the whole retarget wait: the app it brings, if any,
+        # is not known yet. The next keyboard line adopts an app that is
+        # neither the old target nor the terminal, else it is refused.
+        self._target_pending = False
         # The user's per-app notes (app_notes.AppNotes); None = none sent.
         self.app_notes = app_notes
         # Pointer lane for `point "..."` lines; None = not available here.
@@ -380,6 +431,14 @@ class Brain:
             return
         if reason.startswith("user"):
             self.takeovers += 1
+            if self._target_pending:
+                # Issue #236: after the user takes over, the app a pending
+                # click may bring is never adopted, and the old target is not
+                # typed into either: no target until the next prompt records
+                # one, so a keyboard line before it is refused (log only).
+                self._target_pending = False
+                self._refocus_target = None
+                self._log("refocus", line="", result="pending_cleared", reason=reason)
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -864,19 +923,199 @@ class Brain:
             return await self.gate.finalize(cmd, assessed)
 
         async def answered(c: Command, v: Verdict) -> bool:
-            self._answering = True
-            self._asked_t = time.monotonic()
-            try:
-                return await confirm(c, v)
-            finally:
-                self._answering = False
-                self._answered_t = time.monotonic()
+            return await self._ask_terminal(confirm, c, v)
 
         self.gate.confirm = answered
         try:
             return await self.gate.finalize(cmd, assessed)
         finally:
             self.gate.confirm = confirm
+
+    async def _ask_terminal(self, confirm, c: Command, v: Verdict) -> bool:
+        """One terminal confirmation (the gate's, or `_ask_to_adopt`'s). While
+        it is open the keys the user types are the answer, not a takeover."""
+        self._answering = True
+        self._asked_t = time.monotonic()
+        try:
+            if self.front_app is not None:
+                # Every prompt records the app in front again (an approved
+                # click may have brought another app forward since the
+                # last one), unless that is the app the user answered the
+                # last prompt in: then the terminal is still in front and
+                # the target recorded before stays. Not readable: no
+                # target, and the next keyboard line is refused.
+                front = await asyncio.to_thread(self.front_app.front_pid)
+                if front is None or front != self._answered_in:
+                    self._refocus_target = front
+                    self._target_pending = False
+            ok = await confirm(c, v)
+        finally:
+            self._answering = False
+            self._answered_t = time.monotonic()
+            if self.front_app is not None:
+                self._refocus_due = True
+                self._answered_in = None
+        if self.front_app is not None:
+            self._answered_in = await asyncio.to_thread(self.front_app.front_pid)
+        return ok
+
+    async def _ask_to_adopt(self, cmd: Command, pid: int) -> str | None:
+        """A click is pending and an app that is neither the old target nor
+        the terminal is in front: it may be the app the click brought, or one
+        that came forward on its own (a Gatekeeper or update dialog). Ask the
+        user, through the terminal prompt, before typing into it. Returns None
+        on a yes (the prompt re-recorded the target and the app answered in,
+        as any prompt does), else the reason the line is refused: no terminal
+        prompt here, an unreadable bundle id, a system agent on the floor list
+        (`ADOPT_NEVER`, refused without asking), or a no."""
+        confirm = self.gate.confirm
+        if confirm is None or self.cfg.app_client or self.front_app is None:
+            return "adopt_cannot_ask"
+        bundle = await asyncio.to_thread(self.front_app.bundle_id, pid)
+        if bundle is None:
+            return "adopt_bundle_unknown"
+        if bundle.lower() in ADOPT_NEVER:
+            self._log("refocus", line=cmd.verb, result="adopt_never", bundle=bundle)
+            return "adopt_never"
+        name = await asyncio.to_thread(self.front_app.app_name, pid) or bundle
+        verdict = Verdict("confirm", reason=f'the click brought "{name}" ({bundle}) forward; type into it?')
+        self._log("refocus", line=cmd.verb, result="adopt_ask", bundle=bundle)
+        # The prompt records the app in front when it opens as the target, as
+        # every prompt does. Only an explicit yes that still names this app
+        # may keep it: on a no, a timeout, EOF, Ctrl+C, an exception, or a
+        # yes after the app in front changed (`adopt_changed`), the target
+        # is dropped. A refusal can become "skipped: interrupted" (mouse input
+        # while answering) and the run goes on: the next keyboard line before
+        # a new prompt must then be refused (`no_target`), never sent to it.
+        adopted = False
+        try:
+            if not await self._ask_terminal(confirm, cmd, verdict):
+                return "adopt_declined"
+            target, answered_in = self._refocus_target, self._answered_in
+            if self._target_pending or target != pid or answered_in is None or target == answered_in:
+                return "adopt_changed"
+            adopted = True
+            return None
+        finally:
+            if not adopted:
+                self._refocus_target = None
+                self._target_pending = False
+                self._log("refocus", line=cmd.verb, result="adopt_target_dropped")
+
+    async def _refocus(self, cmd: Command) -> str | None:
+        """Issue #236: before the first keyboard line after a terminal
+        confirmation, bring the target app back to the front and check it is
+        frontmost. Returns TARGET_NOT_IN_FRONT when it cannot (the line must
+        not be sent), else None. Also refused: no target (the frontmost app
+        could not be read) and a target that is the app the user answered in
+        (the terminal was in front when the prompt opened), since typing
+        there is what this guards against; the app the user answered in
+        could not be read (the terminal check cannot be made); a third app
+        in front, neither the target nor the app the user answered in, when
+        no click is pending (a dialog that came forward on its own), or
+        unreadable. With a pending target (`_retarget`: a click left the
+        terminal in front): the terminal or the old target in front is
+        refused (the click brought nothing that can be confirmed), and any
+        other app in front is adopted as the target only after the user says
+        yes at a terminal prompt (`_ask_to_adopt`; system agents and an
+        unreadable bundle id are refused without asking). On success the target is kept in `_send_to`
+        for `_still_in_front`."""
+        if not self._refocus_due or self.front_app is None or not sends_keys(cmd) or self._stopping():
+            return None
+        target, answered_in = self._refocus_target, self._answered_in
+        if target is None or answered_in is None or target == answered_in:
+            if target is None:
+                result = "no_target"
+            elif answered_in is None:
+                result = "answered_in_unknown"
+            else:
+                result = "target_is_terminal"
+            return self._refuse_keys(cmd, result)
+        front = await asyncio.to_thread(self.front_app.front_pid)
+        if self._target_pending:
+            if front is None or front == answered_in:
+                return self._refuse_keys(cmd, "pending_terminal_in_front")
+            if front == target:
+                return self._refuse_keys(cmd, "pending_old_target_in_front")
+            why = await self._ask_to_adopt(cmd, front)
+            if why is not None:
+                return self._refuse_keys(cmd, why)
+            if self._stopping():
+                return None  # stopped during the ask: the stop check skips the line
+            # A yes for this app: the ask recorded it as the target (clearing
+            # pending) and the app the user answered in.
+            target, answered_in = self._refocus_target, self._answered_in
+            front = await asyncio.to_thread(self.front_app.front_pid)
+            if front != target and front != answered_in:
+                return self._refuse_keys(cmd, "other_app_in_front")
+            self._log("refocus", line=cmd.verb, result="adopted")
+        elif front != target and front != answered_in:
+            return self._refuse_keys(cmd, "other_app_in_front")
+        how = await asyncio.to_thread(bring_to_front, self.front_app, target)
+        self._log("refocus", line=cmd.verb, result="ok" if how else "not_in_front", via=how)
+        if not how:
+            return self._refuse_keys(cmd, None)
+        self._refocus_due = False
+        self._send_to = target
+        return None
+
+    async def _still_in_front(self, cmd: Command) -> str | None:
+        """Issue #236: right before a refocused keyboard line is sent, read
+        the front app once more. Another app may have come forward during or
+        after the activation (a late window from an earlier click): refused,
+        TARGET_NOT_IN_FRONT. No refocus for this line: None."""
+        target = self._send_to
+        if target is None or self.front_app is None:
+            return None
+        front = await asyncio.to_thread(self.front_app.front_pid)
+        if front == target:
+            return None
+        self._refocus_due = True
+        return self._refuse_keys(cmd, "moved_before_send")
+
+    def _refuse_keys(self, cmd: Command, result: str | None) -> str:
+        if result is not None:
+            self._log("refocus", line=cmd.verb, result=result)
+        self.print(f"  REFUSED {cmd.verb} line: {TARGET_NOT_IN_FRONT}")
+        return TARGET_NOT_IN_FRONT
+
+    async def _retarget(self, cmd: Command) -> None:
+        """Issue #236: an approved line that may bring another app forward (a
+        click, `open`) ran after a prompt and before any keyboard line. Wait
+        briefly for the front app to change from the one the user answered
+        in, and record it as the target, so a keyboard line after the user
+        goes back to the terminal is sent to that app, not to the app
+        recorded at the prompt. Still the terminal when the wait ends: the
+        target is pending (the app the click brings may come later; see
+        `_refocus`). Not readable: no target (the keyboard line is refused). The app the
+        user answered in unknown: nothing to compare with, so no retarget
+        (the keyboard line is refused in `_refocus`)."""
+        if not self._refocus_due or self.front_app is None or sends_keys(cmd) or not moves_focus(cmd):
+            return
+        if self._answered_in is None:
+            return
+        front = await asyncio.to_thread(self._front_after_line)
+        if front is None or front != self._answered_in:
+            self._refocus_target = front
+            self._target_pending = False
+            self._log("refocus", line=cmd.verb, result="retarget" if front is not None else "no_target")
+        else:
+            # A second click that leaves the terminal in front re-arms pending
+            # from this click (log only).
+            result = "pending_rearmed" if self._target_pending else "pending"
+            self._target_pending = True
+            self._log("refocus", line=cmd.verb, result=result)
+
+    def _front_after_line(self) -> int | None:
+        assert self.front_app is not None
+        front = None
+        for i in range(max(1, round(RETARGET_WAIT_S / RETARGET_POLL_S))):
+            if i:
+                time.sleep(RETARGET_POLL_S)
+            front = self.front_app.front_pid()
+            if front is not None and front != self._answered_in:
+                return front
+        return front
 
     async def _dispatch(
         self,
@@ -990,16 +1229,22 @@ class Brain:
             self._not_run(cmd)  # the planned focus never happened
             self._stop_on_refused(cmd, f"{cmd.verb} denied")  # after the let-go above, which a stop would skip
             return
+        self._send_to = None
+        refocus_error = await self._refocus(cmd)
         if self._stopping():
             # Stopped while the gate ran (a decider call, a confirmation):
             # a stopped run sends nothing more.
             self._skip_stopped(cmd, timing, held)
             return
+        refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
-        res = await self.executor.execute(
-            replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
-        )
+        if refocus_error:
+            res = ExecResult(cmd, error=refocus_error)
+        else:
+            res = await self.executor.execute(
+                replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
+            )
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held)  # the sink saw the stop before it posted
             return
@@ -1022,6 +1267,13 @@ class Brain:
             elif self._stopping():
                 self._skip_stopped(cmd, timing, held)  # stopped during the re-check: no re-send
                 return
+            elif refocus_error := await self._refocus(cmd):  # the re-check may have asked
+                res = ExecResult(cmd, error=refocus_error)
+            elif self._stopping():
+                self._skip_stopped(cmd, timing, held)
+                return
+            elif refocus_error := await self._still_in_front(cmd):
+                res = ExecResult(cmd, error=refocus_error)
             else:
                 res = await self.executor.execute(cmd, frame)
                 if res.error == STOPPED_BEFORE_SEND:
@@ -1030,6 +1282,8 @@ class Brain:
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if moves_focus(cmd):
             self._note_focus_moved()
+        if res.error is None:
+            await self._retarget(cmd)
         if mouse and res.error is None:
             self._held_at = hold_at if cmd.verb == "hold" else None
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
@@ -1737,18 +1991,25 @@ class Brain:
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
-        including a cancel (user stop, session closed) or an unexpected error."""
-        try:
-            return await self._run(task)
-        except BaseException:
-            for w in self._watchers:
-                w.cancel()
-            self._watchers = []
-            await self._let_go_bounded("run ended with an error or a cancel")
-            released = self.executor.release_all()
-            if released:
-                self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-            raise
+        including a cancel (user stop, session closed) or an unexpected error.
+        A run that acts holds the acting lock (safety/acting.py) throughout."""
+        with self.acting():
+            try:
+                return await self._run(task)
+            except BaseException:
+                for w in self._watchers:
+                    w.cancel()
+                self._watchers = []
+                await self._let_go_bounded("run ended with an error or a cancel")
+                released = self.executor.release_all()
+                if released:
+                    self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+                raise
+
+    def acting(self):
+        """The acting lock when this brain posts real input (not Dry-run or
+        Guide); AgentActing when another run holds it."""
+        return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
     async def _run(self, task: str) -> RunResult:
         self.task = task

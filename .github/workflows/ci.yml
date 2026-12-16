@@ -279,7 +279,9 @@ jobs:
 
   # Build only, never published. The bundled Python (python.org embeddable,
   # signed by the PSF) is pinned with its SHA-256 in build-msi.ps1; the host
-  # Python that runs pip must be the same minor version (3.13).
+  # Python that runs pip must be the same minor version (3.13). The built MSI
+  # is then installed on the runner, checked (Apps and features, the Start
+  # menu entry, the installed brain) and removed (check-msi.ps1).
   msi:
     name: msi
     runs-on: windows-latest
@@ -299,3 +301,9 @@ jobs:
       - name: Build the MSI
         shell: pwsh
         run: clients/windows/packaging/build-msi.ps1 -HostPython python
+      - name: Install, check and remove the MSI
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
+          if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
+          clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName

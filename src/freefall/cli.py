@@ -803,6 +803,7 @@ async def _run_async(args, cfg: Config) -> int:
     )
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
+    from .act.focus import make_front_app
 
     brain = Brain(
         provider=provider,
@@ -817,6 +818,9 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        # Keyboard lines after a terminal confirmation go back to the target
+        # app first (issue #236). Live only: dry-run never asks.
+        front_app=make_front_app() if live else None,
         config=BrainConfig(
             max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,
@@ -1071,11 +1075,16 @@ def cmd_run(args) -> int:
             if answer.strip() != "live":
                 print("aborted")
                 return 2
+    from .safety.acting import AgentActing
+
     try:
         return asyncio.run(_run_async(args, cfg))
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")
         return 130
+    except AgentActing as exc:
+        print(f"refusing --live: {exc}", file=sys.stderr)
+        return 2
 
 
 # ---------------------------------------------------------------------- replay
@@ -1224,8 +1233,19 @@ STT_LANGUAGE_HELP = (
 )
 
 
+class _ExactArgs(argparse.ArgumentParser):
+    """No flag abbreviations: `--yes` is not `--yes-live` and `--no-c` is not
+    `--no-confirm` (public #63: a shortened flag could turn a run's checks off
+    past a rule that looks for the full name). Subcommands inherit it, since
+    argparse builds them from the parent's class."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _ExactArgs(
         prog="freefall",
         description="Voice-and-screen computer-use agent for macOS and Windows",
     )

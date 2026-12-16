@@ -168,10 +168,11 @@ _BREAKS = "".join(re.escape(ch) for ch in sorted(LINE_BREAKS))
 # Typing a command that starts another Freefall agent (public #63: under
 # --live the model retyped a `freefall run --live --yes-live ...` it saw on
 # screen into a terminal and pressed Return, at risk 0). Such a command asks;
-# one that also turns the new agent's checks off is refused. The CLI accepts
-# flag prefixes, so `--yes` is --yes-live and `--no-c` is --no-confirm. This
-# sees a command typed in one go only: not history recall, an alias, or a
-# command typed in pieces.
+# one that also turns the new agent's checks off is refused. Versions before
+# the CLI took whole flag names only read `--yes` as --yes-live and `--no-c`
+# as --no-confirm, so prefixes still count. A command typed in pieces is
+# checked again on Return (typed_line); history recall and aliases are not
+# seen here, and the acting lock (safety/acting.py) stops a second live run.
 _FREEFALL_AGENT = re.compile(
     rf"""(?:\A|(?<=[\s;&|(`'"{_BREAKS}]))
         (?:
@@ -232,9 +233,14 @@ def starts_freefall_agent(text: str) -> str | None:
     return found
 
 
-# Windows: Shift+Delete deletes files without the Recycle Bin. Locking and
-# Run do not ask; closing does (CLOSE_COMBOS below).
+# Windows: Shift+Delete deletes files without the Recycle Bin. Closing asks
+# too (CLOSE_COMBOS below), and so do Run and locking (WINDOWS_SYSTEM_COMBOS).
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
+# Windows only (the Win key is `cmd`): Win+R opens the Run box, which starts
+# any command typed into it, and Win+L locks the PC, which ends the session the
+# user is watching. Both ask, like a send.
+WINDOWS_SYSTEM_COMBOS = [{"cmd", "r"}, {"cmd", "l"}]
+SYSTEM_REASON = "opens Run or locks the PC"
 # Quitting an app and closing a window or tab can lose unsaved work and
 # whatever the window held, and the model cannot see what that is: these ask
 # at any risk score, like deleting, and also with confirmations off (the
@@ -247,10 +253,21 @@ WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {
 CLOSE_REASON = "quits or closes"
 
 
+def join_continuations(text: str) -> str:
+    """The text as the shell reads it after a backslash before a line break:
+    both gone, the lines joined with nothing between them (`su\\` Return `do`
+    is `sudo`). Any character that types as Return counts, and so does CR LF."""
+    return _CONTINUATION.sub("", re.sub(r"\\\r\n", "", text))
+
+
 def normalize_for_deny(text: str) -> str:
     """Undo shell obfuscation for the deny check only; the typed text is unchanged."""
     out = re.sub(r"\$\{IFS\}|\$IFS", " ", text)
     # A backslash before a line break continues the command on the next line.
+    # The shell joins the two with nothing between them; this keeps a space,
+    # and text_rules also checks the text joined the shell's way
+    # (join_continuations), so "su\" Return "do ls" reads as "sudo ls" while
+    # "sudo \" Return "ls" still reads as sudo.
     out = re.sub(r"\\\r?\n", " ", out)
     # Quotes inside or around a bare word vanish in the shell: ba''sh,
     # b"a"sh, 'sh' and $'curl' run bash, sh and curl.
@@ -315,6 +332,41 @@ def leaves_field_at(text: str) -> int:
 def _tab_then_press(text: str) -> bool:
     i = leaves_field_at(text)
     return i >= 0 and (" " in text[i:] or has_line_break(text[i:]))
+
+
+# The line typed since the last Return. A command typed in pieces (`type
+# "freefall run "`, `type "--live --yes-live"`, `press return`) passes each
+# piece's check, so the Return that runs it checks the whole line again against
+# the deny and agent rules. One record per session (TypedLine), so it spans
+# the session's tasks and direct commands, clicks and focus changes (the gate
+# cannot see what a click did to it); any Return ends it, also one in another
+# field. A lone Delete drops its last character. Not seen: other erase and
+# reorder keys, shell continuation lines, history recall, pasted text
+# (docs/safety.md). A line longer than the cap keeps its tail and its Return
+# asks.
+TYPED_LINE_CAP = 4000
+TYPED_LINE_NOTE = " (the whole typed line)"
+# Control+M is a carriage return and Control+J a line feed in a terminal: both
+# run the line like Return.
+RETURN_CHORDS = [{"control", "m"}, {"control", "j"}]
+
+
+@dataclass
+class TypedLine:
+    """Text typed since the last Return. Shared by reference: the server's
+    gates all hold their session's one, like its held keys."""
+
+    text: str = ""
+    overflow: bool = False
+
+
+def line_after(text: str) -> str | None:
+    """The text after its last line break that ends a line, or None when no
+    line ends in it. A backslash before the break continues the line."""
+    for i in range(len(text) - 1, -1, -1):
+        if text[i] in LINE_BREAKS and not (i > 0 and text[i - 1] == "\\"):
+            return text[i + 1 :]
+    return None
 
 
 def _unside(k: str) -> str:
@@ -548,11 +600,55 @@ class SafetyGate:
         self.live = live
         self.confirmations = confirmations
         self.held: set[str] = set()
+        # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
+        # The server gives every gate of a session the session's record.
+        self.line = TypedLine()
         pc = self.platform != "macos"
         self.confirm_combos = CONFIRM_COMBOS + WINDOWS_CONFIRM_COMBOS if pc else CONFIRM_COMBOS
         self.close_combos = CLOSE_COMBOS + WINDOWS_CLOSE_COMBOS if pc else CLOSE_COMBOS
+        self.system_combos = WINDOWS_SYSTEM_COMBOS if self.platform == "windows" else []
         self.send_combos = WINDOWS_SEND_COMBOS if pc else SEND_COMBOS
         self.safe_combos = WINDOWS_SAFE_COMBOS if pc else SAFE_COMBOS
+
+    @property
+    def typed_line(self) -> str:
+        return self.line.text
+
+    @typed_line.setter
+    def typed_line(self, value: str) -> None:
+        self.line.text = value
+
+    @property
+    def typed_overflow(self) -> bool:
+        return self.line.overflow
+
+    @typed_overflow.setter
+    def typed_overflow(self, value: bool) -> None:
+        self.line.overflow = value
+
+    def chords(self) -> bool:
+        """Typed characters go down as chords (a held Cmd, Control or Option), not text."""
+        return bool(self.held_keys() & CHORD_MODIFIERS)
+
+    def enters_line(self, cmd: Command) -> bool:
+        """The line runs: Return goes down (`press` or `hold` of it, or typed
+        text with a line break), or Control+M or Control+J, as a combo or as a
+        typed m or j under a held Control."""
+        if cmd.verb == "press":
+            keys = {_unside(k) for k in cmd.args["keys"]}
+        elif cmd.verb == "hold":
+            keys = {_unside(str(cmd.args.get("key")))}
+        elif cmd.verb in TEXT_VERBS:
+            text = cmd.args["text"]
+            if "control" in self.held_keys():
+                return any(typed_key(ch) in ("m", "j", "return") for ch in text)
+            return has_line_break(text)
+        else:
+            return False
+        if "return" in keys:
+            return True
+        keys |= self.held_keys() & {"control"}
+        return any(c <= keys for c in RETURN_CHORDS)
 
     def keys_down(self, cmd: Command, held: Iterable[str] = ()) -> set[str]:
         """The keys a press or key hold puts down together, with the keys
@@ -581,22 +677,35 @@ class SafetyGate:
             return Verdict("confirm", f"{CLOSE_REASON}: {combo}")
         if any(c <= keys for c in self.send_combos):
             return Verdict("confirm", f"sends: {combo}")
+        if any(c <= keys for c in self.system_combos):
+            return Verdict("confirm", f"{SYSTEM_REASON}: {combo}")
+        return None
+
+    def text_rules(self, text: str) -> Verdict | None:
+        """The deny and agent rules for typed text, on one `type` line or on
+        the whole line typed before a Return (`typed_line`)."""
+        # The Windows check reads the raw text: normalize_for_deny drops
+        # backslashes, which are path separators on Windows.
+        joined = join_continuations(text)
+        if (
+            DENY_TEXT.search(normalize_for_deny(text))
+            or (joined != text and DENY_TEXT.search(normalize_for_deny(joined)))
+            or (self.platform == "windows" and WINDOWS_DENY_TEXT.search(text))
+        ):
+            return Verdict("deny", "dangerous shell text")
+        agent = starts_freefall_agent(text)
+        if agent == "deny":
+            return Verdict("deny", "starts another Freefall agent with its checks off")
+        if agent == "confirm":
+            return Verdict("confirm", "starts another Freefall agent")
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
-            # The Windows check reads the raw text: normalize_for_deny drops
-            # backslashes, which are path separators on Windows.
-            if DENY_TEXT.search(normalize_for_deny(text)) or (
-                self.platform == "windows" and WINDOWS_DENY_TEXT.search(text)
-            ):
-                return Verdict("deny", "dangerous shell text")
-            agent = starts_freefall_agent(text)
-            if agent == "deny":
-                return Verdict("deny", "starts another Freefall agent with its checks off")
-            if agent == "confirm":
-                return Verdict("confirm", "starts another Freefall agent")
+            v = self.text_rules(text)
+            if v is not None:
+                return v
             if has_line_break(text):
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
@@ -828,6 +937,10 @@ class SafetyGate:
             again = self.rule_check(cmd)
             if again is not None and again.action != "allow":
                 v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
+        line = self.line_check(cmd)
+        if line is not None and v.action != "deny" and (line.action == "deny" or v.action == "allow"):
+            # Escalate only: a Return runs the whole line typed before it.
+            v = Verdict(line.action, line.reason, v.risk, v.decision_ms, v.backend)
         if v.action == "allow" and v.fast and (self.held_keys() or self.mouse_held()):
             # The fast path was granted with nothing held. A key or button
             # the line into a chord the decider never saw: fail closed.
@@ -841,6 +954,41 @@ class SafetyGate:
                 return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
+
+    def line_check(self, cmd: Command) -> Verdict | None:
+        """On a Return, the deny and agent rules on the whole line typed since
+        the last one (with this line's own text, if it types the Return).
+        Reads `typed_line` only, so calling it twice is the same."""
+        if not self.enters_line(cmd) or not (self.typed_line or self.typed_overflow):
+            return None
+        typed = cmd.verb in TEXT_VERBS and not self.chords()
+        line = self.typed_line + (cmd.args["text"] if typed else "")
+        v = self.text_rules(line)
+        if v is not None:
+            return Verdict(v.action, v.reason + TYPED_LINE_NOTE)
+        if self.typed_overflow:
+            return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check")
+        return None
+
+    def track_line(self, cmd: Command) -> None:
+        """Update `typed_line` after a line that runs (command order)."""
+        if cmd.verb in TEXT_VERBS and not self.chords():
+            line = self.typed_line + cmd.args["text"]
+            rest = line_after(line)
+            if rest is not None:
+                line, self.typed_overflow = rest, False
+        elif self.enters_line(cmd):
+            if not self.typed_line.endswith("\\"):
+                self.typed_line, self.typed_overflow = "", False
+                return
+            line = self.typed_line + "\n"  # a backslash continues the line
+        elif cmd.verb == "press" and cmd.args["keys"] == ["delete"]:
+            line = self.typed_line[:-1]
+        else:
+            return
+        if len(line) > TYPED_LINE_CAP:
+            line, self.typed_overflow = line[-TYPED_LINE_CAP:], True
+        self.typed_line = line
 
     def closes(self, cmd: Command) -> str | None:
         """The close reason when the line, with the keys held now, quits an
@@ -883,6 +1031,7 @@ class SafetyGate:
                     self.held.clear()
                 else:
                     self.held.discard(cmd.args["key"])
+            self.track_line(cmd)
         return v
 
 
