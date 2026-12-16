@@ -62,8 +62,27 @@ if ($Entry.Publisher -ne "Freefall") { throw "Apps and features: publisher '$($E
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
+foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
   if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
+}
+
+# What a user types in a new CMD window finds both commands on PATH (public
+# #1105: freefall-brain.cmd was only in the install folder, not on PATH). A new
+# terminal reads PATH from the registry; this process still has the old one.
+$OldPath = $env:Path
+$env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+try {
+  foreach ($Name in @("freefall-brain.cmd", "freefall-windows.exe")) {
+    $Found = @(& where.exe $Name 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $Found) { throw "$Name is not on PATH after install" }
+    Write-Host "on PATH: $Name -> $($Found[0])"
+  }
+  # By name, through the bin\ launcher, to the brain: it answers --help.
+  $Help = & cmd.exe /d /c "freefall-brain.cmd --help" | Out-String
+  if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "freefall-brain.cmd --help by name failed: $Help" }
+  Write-Host "freefall-brain.cmd by name: starts the brain"
+} finally {
+  $env:Path = $OldPath
 }
 # The launchers keep CRLF line ends (cmd can miss a goto label in LF-only files).
 $Launcher = [IO.File]::ReadAllText((Join-Path $InstallDir "freefall.cmd"))

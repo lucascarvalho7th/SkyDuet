@@ -115,7 +115,22 @@
   "\\x41",
   "\\101",
   "\\x4",
-  "\\1"
+  "\\1",
+  " -w a",
+  " -w a -e",
+  " -w \"a",
+  " -w:a",
+  "start-process cmd '",
+  "saps powershell -a '",
+  " -ArgumentList '",
+  "set-mppreference ",
+  " -drtm",
+  "–e ",
+  "-ep x ",
+  "@('",
+  "','",
+  "add-mppreference -x ",
+  "start "
  ],
  "sizes": [
   10,

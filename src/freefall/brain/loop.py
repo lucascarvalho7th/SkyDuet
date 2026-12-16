@@ -175,12 +175,42 @@ class BrainConfig:
     private_drive: bool = False
 
 
+# macOS chords loginwindow handles even when posted to one app's process
+# (verified: control+cmd+q sent to a single pid locks the screen): lock,
+# log out, Force Quit, sleep, restart and shut down. Never sent in Background
+# or Private Drive; the client refuses them in every acting mode too.
+SESSION_COMBOS_MACOS = [
+    {"control", "cmd", "q"},
+    {"cmd", "shift", "q"},
+    {"cmd", "option", "shift", "q"},
+    {"cmd", "option", "escape"},
+    {"cmd", "option", "shift", "escape"},
+]
+
+# Also handled by the system on macOS: the Dock, VoiceOver and the keyboard
+# focus keys (menu bar, Dock, status menus).
+SYSTEM_COMBOS_MACOS = [
+    {"cmd", "option", "d"},
+    {"cmd", "f5"},
+    {"cmd", "option", "f5"},
+    {"control", "f2"},
+    {"control", "f3"},
+    {"control", "f8"},
+]
+
 # Shortcuts the system handles, not the app in front, per platform. Key names
 # are the parsed ones: win and super are `cmd`, alt is `option`, ctrl is
 # `control`. control+space is left out on purpose: in an editor it is the
 # app's own completion shortcut.
 GLOBAL_COMBOS = {
-    "macos": [{"cmd", "space"}, {"cmd", "option", "space"}, {"cmd", "tab"}, {"cmd", "shift", "tab"}],
+    "macos": [
+        {"cmd", "space"},
+        {"cmd", "option", "space"},
+        {"cmd", "tab"},
+        {"cmd", "shift", "tab"},
+        *SESSION_COMBOS_MACOS,
+        *SYSTEM_COMBOS_MACOS,
+    ],
     "windows": [
         {"cmd"},
         {"cmd", "s"},
@@ -206,6 +236,13 @@ GLOBAL_COMBOS = {
 SCREENSHOT_COMBOS = [{"cmd", "shift", k} | c for k in ("3", "4", "5") for c in (set(), {"control"})]
 
 
+def chord_keys(keys: list[str]) -> set[str]:
+    """The keys of a chord as compared: right-hand modifiers as left, fn and
+    globe dropped (only control, cmd, option, shift and the main key count)."""
+    out = {k.removeprefix("right") if k.startswith("right") and k != "right" else k for k in keys}
+    return out - {"fn", "globe"}
+
+
 def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
     """True for a `press` Private Drive refuses: a system-wide shortcut, or
     on macOS a screenshot chord."""
@@ -213,7 +250,7 @@ def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
         return True
     if cmd.verb != "press" or resolve_platform(platform) != "macos":
         return False
-    keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k for k in cmd.args["keys"]}
+    keys = chord_keys(cmd.args["keys"])
     return keys in SCREENSHOT_COMBOS
 
 
@@ -222,7 +259,7 @@ def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
     cmd+space on macOS or win or alt+tab on Windows."""
     if cmd.verb != "press":
         return False
-    keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k for k in cmd.args["keys"]}
+    keys = chord_keys(cmd.args["keys"])
     return keys in GLOBAL_COMBOS[resolve_platform(platform)]
 
 
@@ -319,6 +356,7 @@ class Brain:
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
         self.frames_held = frames_held
+        self._verify_held: str | None = None  # why the last done check was not judged
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
         self.front_app = front_app
@@ -587,10 +625,16 @@ class Brain:
                 self._refused_turn = True
                 if self.cfg.private_drive:
                     self.confirmed.append(f"{cmd.as_written} (refused: private mode)")
+                    if resolve_platform(self.cfg.platform) == "macos":
+                        why = (
+                            "in Private mode keys go only to the shared app, so system shortcuts (app search, "
+                            "the app switcher) and screenshots do nothing"
+                        )
+                    else:
+                        why = "in Private mode system shortcuts and screenshots are not sent"
                     self.feedback.append(
-                        f"{cmd.as_written} refused: in Private mode keys go only to the shared app, so system "
-                        "shortcuts (app search, the app switcher) and screenshots do nothing. Work inside the "
-                        "shared app. The rest of that turn was skipped."
+                        f"{cmd.as_written} refused: {why}. Work inside the shared app. "
+                        "The rest of that turn was skipped."
                     )
                     self.print(f"  REFUSED {cmd.raw}: private mode")
                     self._log("private_refused", line=cmd.raw)
@@ -2051,8 +2095,10 @@ class Brain:
             self._log("done_check", ok=False, reason=why)
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
+        self._verify_held = None
         if self._frames_held_now() and (why := await self._wait_frames()) is not None:
             self.print(f"done not judged: the app is holding screen frames ({why})")
+            self._verify_held = why
             return None
         frame = self.ring.newest()
         if frame is None:
@@ -2248,7 +2294,12 @@ class Brain:
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
-                    result.error = "model said done but step_done returned no verdict"
+                    result.error = (
+                        f"model said done but the app held the screen until the deadline ({self._verify_held}), "
+                        "so it was not checked"
+                        if self._verify_held
+                        else "model said done but step_done returned no verdict"
+                    )
                     break
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this

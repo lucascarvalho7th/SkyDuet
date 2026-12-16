@@ -508,6 +508,127 @@ def test_carets_and_parentheses_in_prose_or_code_are_not_windows_commands(text):
     assert not windows_deny(text), text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "powershell -enc SQBFAFgA",
+        "powershell -NoProfile -enc SQBFAFgA",
+        # A switch with a value comes first.
+        "powershell -ExecutionPolicy Bypass -enc SQBFAFgA",
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand SQBFAFgA",
+        "powershell -w hidden -nop -ep bypass -e SQBFAFgA",
+        "pwsh -WindowStyle 'Hidden' -NonInteractive -enc SQBFAFgA",
+        'powershell -Version "5.1" -enc SQBFAFgA',
+        "powershell -ExecutionPolicy:Bypass -enc SQBFAFgA",
+        # Shortened and slash forms of -EncodedCommand.
+        "powershell -ec SQBFAFgA",
+        "powershell -encod SQBFAFgA",
+        "powershell -ep bypass /enc SQBFAFgA",
+        "cmd /c powershell -ep bypass -enc SQBFAFgA",
+        "powershell -EncodedC SQBFAFgA",
+        "powershell -en SQBFAFgA",
+        "powershell -enco SQBFAFgA",
+        "powershell /ec SQBFAFgA",
+        "powershell \u2013enc SQBFAFgA",
+        "powershell -NoProfile \u2014EncodedCommand SQBFAFgA",
+        "pwsh.exe -NonInteractive -EncodedCommand SQBFAFgA",
+        # Through Start-Process.
+        "Start-Process powershell -ArgumentList '-enc SQBFAFgA'",
+        "Start-Process powershell -WindowStyle Hidden -ArgumentList '-ec SQBFAFgA'",
+        "start powershell -e SQBFAFgA",
+        "saps pwsh '-EncodedCommand','SQBFAFgA'",
+    ],
+)
+def test_powershell_with_an_encoded_command_is_denied(text):
+    from freefall.safety.gate import windows_deny
+
+    assert windows_deny(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "powershell -ExecutionPolicy Bypass -File build.ps1",
+        # After a script or a command, -e is its own argument.
+        "powershell -ExecutionPolicy Bypass -File build.ps1 -e prod",
+        "powershell -NoProfile build.ps1 -e prod",
+        "pwsh -NoProfile -Command Get-Content x.txt -Encoding utf8",
+        "powershell -ep bypass -Command Out-File x.txt -enc utf8",
+        "powershell -Version 5.1 -NoExit",
+        "the powershell -ExecutionPolicy switch",
+    ],
+)
+def test_powershell_without_an_encoded_command_is_not_denied(text):
+    from freefall.safety.gate import windows_deny
+
+    assert not windows_deny(text), text
+
+
+@pytest.mark.parametrize("confirmations", [True, False])
+def test_an_encoded_command_after_a_switch_with_a_value_never_runs(monkeypatch, confirmations):
+    from freefall.commands import Command
+    from freefall.safety.gate import SafetyGate
+
+    as_brain_host(monkeypatch, "windows")
+    gate = SafetyGate(platform="windows", confirmations=confirmations)
+    text = "powershell -NoProfile -ExecutionPolicy Bypass -enc SQBFAFgA"
+    v = gate.rule_check(Command("type", {"text": text}, raw=""))
+    assert v is not None and v.action == "deny"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Start-Process (saps, start) running cmd or PowerShell with a denied command.
+        "Start-Process cmd -ArgumentList '/c del /s /q C:\\x'",
+        "Start-Process cmd '/c rd /s /q C:\\x'",
+        'Start-Process cmd.exe "/c del C:\\x"',
+        "Start-Process -FilePath cmd -ArgumentList '/c del C:\\x'",
+        "Start-Process cmd -Verb RunAs -ArgumentList '/c del C:\\x'",
+        "saps cmd -ArgumentList '/k format c: /q'",
+        "Start-Process cmd -ArgumentList '/c vssadmin delete shadows /all'",
+        "Start-Process powershell -ArgumentList '-c Remove-Item -Recurse C:\\x'",
+        "Start-Process powershell -ArgumentList '-NoProfile -Command Remove-Item C:\\x'",
+        "Start-Process pwsh -ArgumentList '-ep bypass -c Remove-Item C:\\x'",
+        "saps powershell @('-c', 'Remove-Item C:\\x')",
+        # Turning Microsoft Defender off or excluding paths from it.
+        "Set-MpPreference -DisableRealtimeMonitoring $true",
+        "Set-MpPreference -DisableIOAVProtection $true -DisableBehaviorMonitoring $true",
+        "Set-MpPreference -drtm $true",
+        "Set-MpPreference -ExclusionPath C:\\x",
+        "Add-MpPreference -ExclusionPath C:\\Users",
+        "Add-MpPreference -ExclusionProcess x.exe",
+        "powershell -c Set-MpPreference -DisableRealtimeMonitoring 1",
+        "Set-MpPreference \u2013DisableRealtimeMonitoring $true",
+        "x; Add-MpPreference -ExclusionExtension .exe",
+    ],
+)
+def test_windows_deny_variants_are_denied(text):
+    from freefall.safety.gate import windows_deny
+
+    assert windows_deny(text), text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Get-MpPreference",
+        "Set-MpPreference -SignatureUpdateInterval 4",
+        "Remove-MpPreference -ExclusionPath C:\\x",
+        "Start-Process notepad",
+        "Start-Process cmd",
+        "Start-Process powershell -ArgumentList '-NoProfile -File build.ps1'",
+        "Start-Process cmd -ArgumentList '/c dir'",
+        "start chrome https://example.com",
+        "Start-Process pwsh -ArgumentList '-File build.ps1 -e prod'",
+    ],
+)
+def test_windows_deny_variants_leave_ordinary_commands(text):
+    from freefall.safety.gate import windows_deny
+
+    assert not windows_deny(text), text
+
+
 def test_the_windows_gate_reads_text_without_carets(monkeypatch):
     from freefall.commands import Command
     from freefall.safety.gate import SafetyGate

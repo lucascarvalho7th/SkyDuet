@@ -63,6 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Apps a crashed or killed run asked for their accessibility tree go back first.
+        try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
+        SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
+        SecureFieldMask.restoreAfterCrash()
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
         state.openUpdate = { [weak self, weak u] in
@@ -307,7 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
         state.brain.stop()  // only stops a brain this app started
-        SecureFieldMask.restoreElectronAccessibility()  // Electron apps go back as they were
+        SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
     }
 
     /// "Screen → OpenAI" next to the icon while frames stream, with the full

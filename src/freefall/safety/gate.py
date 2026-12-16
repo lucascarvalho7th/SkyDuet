@@ -213,12 +213,43 @@ _WIN_COMMANDS = (
     r"initialize-disk|format-volume|remove-partition|remove-volume|stop-computer|restart-computer|stop-process|"
     r"invoke-expression|iex|format|sc|reg|vssadmin|wmic)(?:\.exe|\.com)?\b"
 )
+# PowerShell reads a switch after -, / or a dash look-alike (en dash, em
+# dash, horizontal bar). Some of its switches take a value
+# (`-ExecutionPolicy Bypass`, `-w hidden`, `-Verb RunAs`); only those take
+# one here, so in `-File build.ps1 -e prod` the -e belongs to the script.
+_PS_DASH = "[-/–—―]"
+_PS_VALUED = (
+    r"(?:ep|ex\w*+|w\w*+|v\w*+|o\w*+|if|inp\w*+|psc\w*+|config\w*+|custom\w*+|settings\w*+)"
+    r"""\s++(?:"[^"\r\n]*+"|'[^'\r\n]*+'|[^\s;&|()<>"'/-][^\s;&|()<>"']*+)"""
+)
+# Between a shell and its switches may stand what Start-Process passes on:
+# quotes, commas and @( (`Start-Process cmd -ArgumentList '/c del x'`,
+# `saps powershell @('-c', 'Remove-Item x')`).
+_ARGS_SEP = r"""[\s'",@(]"""
 _WIN_SHELL = (
     r"(?:(?:\b(?:cmd|powershell|pwsh)(?:\.exe)?|%comspec%|\$env:comspec\b|\$\{env:comspec\})\"?"
-    rf"(?:(?:\s*+[/-](?!{_WIN_COMMANDS})[\w:]++)++\s*+|(?:\s*+[/-][\w:]++)++\s++|\s++))"
+    rf"(?:(?:{_ARGS_SEP}*+(?:-{_PS_VALUED}|[/-](?!{_WIN_COMMANDS})[\w:]++))++\s*+"
+    rf"|(?:{_ARGS_SEP}*+[/-][\w:]++)++\s++|\s++))"
+)
+# Start-Process (also saps and start) starts the program named after it.
+_WIN_START = r"""\b(?:start-process|saps|start)(?:\s++-f\w*+)?\s++['"]?"""
+# PowerShell with an encoded command, which nobody can read before it runs:
+# -EncodedCommand in any shortened form (-e, -ec, -en ... -EncodedC), after
+# other switches and what Start-Process passes on.
+_PS_ENCODED = rf"""{_PS_DASH}e(?:c|n(?:c(?:o(?:d(?:ed?\w*+)?)?)?)?)?(?=[\s'",])"""
+_PS_RUNS_ENCODED = (
+    rf"""(?:powershell|pwsh)(?:\.exe)?['"]?{_ARGS_SEP}++"""
+    rf"(?:(?!{_PS_ENCODED}){_PS_DASH}(?:{_PS_VALUED}|[\w:]++){_ARGS_SEP}++)*+{_PS_ENCODED}"
+)
+# Turning Microsoft Defender off or excluding paths from it: Set-MpPreference
+# with a -Disable... switch (or its d... alias: -drtm) or an -Exclusion...
+# list, and Add-MpPreference -Exclusion....
+_DEFENDER_OFF = (
+    r"(?:set|add)-mppreference\b[^;&|\r\n]*?\s[-–—―]"
+    r"(?:d\w*+|exclusion\w*+)"
 )
 WINDOWS_DENY_TEXT = re.compile(
-    rf"""(?:^|[;&|({{'\r\n"]|{_WIN_SHELL})\s*+"""
+    rf"""(?:^|[;&|({{'\r\n"]|{_WIN_SHELL}|{_WIN_START})\s*+"""
     r"""
         @?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?
         (?:
@@ -233,7 +264,12 @@ WINDOWS_DENY_TEXT = re.compile(
           | reg(?:\.exe)?\s+(?:delete|import|restore)\b
           | vssadmin(?:\.exe)?\s+delete\b
           | wmic(?:\.exe)?\s++shadowcopy\b[^;&|\r\n]*?\bdelete\b
-          | (?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-e(?:nc(?:odedcommand)?)?\s
+          | """
+    + _PS_RUNS_ENCODED
+    + r"""
+          | """
+    + _DEFENDER_OFF
+    + r"""
         )
       | =\s*+(?:invoke-expression|iex)(?=[\s(])""",
     re.I | re.X,

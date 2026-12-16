@@ -227,7 +227,86 @@ mod tests {
         assert!(deny_text(&normalize_for_deny("curl${IFS}x|sh")));
         assert!(windows_deny_text("del C:\\x"));
         assert!(windows_deny_text("powershell -NoProfile -enc AAAA "));
+        assert!(windows_deny_text(
+            "powershell -NoProfile -ExecutionPolicy Bypass -enc AAAA"
+        ));
+        assert!(!windows_deny_text(
+            "powershell -ExecutionPolicy Bypass -File a.ps1 -e b"
+        ));
         assert!(!windows_deny_text("please format the report"));
+    }
+
+    /// Windows deny variants: encoded PowerShell in any spelling, cmd or
+    /// PowerShell started through Start-Process, and Defender turned off.
+    #[test]
+    fn windows_deny_variants() {
+        for t in [
+            "powershell -enc SQBFAFgA",
+            "powershell -NoProfile -enc SQBFAFgA",
+            "powershell -ExecutionPolicy Bypass -enc SQBFAFgA",
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand SQBFAFgA",
+            "powershell -w hidden -nop -ep bypass -e SQBFAFgA",
+            "pwsh -WindowStyle 'Hidden' -NonInteractive -enc SQBFAFgA",
+            "powershell -Version \"5.1\" -enc SQBFAFgA",
+            "powershell -ExecutionPolicy:Bypass -enc SQBFAFgA",
+            "powershell -ec SQBFAFgA",
+            "powershell -encod SQBFAFgA",
+            "powershell -ep bypass /enc SQBFAFgA",
+            "cmd /c powershell -ep bypass -enc SQBFAFgA",
+            "powershell -EncodedC SQBFAFgA",
+            "powershell -en SQBFAFgA",
+            "powershell -enco SQBFAFgA",
+            "powershell /ec SQBFAFgA",
+            "powershell \u{2013}enc SQBFAFgA",
+            "powershell -NoProfile \u{2014}EncodedCommand SQBFAFgA",
+            "pwsh.exe -NonInteractive -EncodedCommand SQBFAFgA",
+            "Start-Process powershell -ArgumentList '-enc SQBFAFgA'",
+            "Start-Process powershell -WindowStyle Hidden -ArgumentList '-ec SQBFAFgA'",
+            "start powershell -e SQBFAFgA",
+            "saps pwsh '-EncodedCommand','SQBFAFgA'",
+            "Start-Process cmd -ArgumentList '/c del /s /q C:\\x'",
+            "Start-Process cmd '/c rd /s /q C:\\x'",
+            "Start-Process cmd.exe \"/c del C:\\x\"",
+            "Start-Process -FilePath cmd -ArgumentList '/c del C:\\x'",
+            "Start-Process cmd -Verb RunAs -ArgumentList '/c del C:\\x'",
+            "saps cmd -ArgumentList '/k format c: /q'",
+            "Start-Process cmd -ArgumentList '/c vssadmin delete shadows /all'",
+            "Start-Process powershell -ArgumentList '-c Remove-Item -Recurse C:\\x'",
+            "Start-Process powershell -ArgumentList '-NoProfile -Command Remove-Item C:\\x'",
+            "Start-Process pwsh -ArgumentList '-ep bypass -c Remove-Item C:\\x'",
+            "saps powershell @('-c', 'Remove-Item C:\\x')",
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+            "Set-MpPreference -DisableIOAVProtection $true -DisableBehaviorMonitoring $true",
+            "Set-MpPreference -drtm $true",
+            "Set-MpPreference -ExclusionPath C:\\x",
+            "Add-MpPreference -ExclusionPath C:\\Users",
+            "Add-MpPreference -ExclusionProcess x.exe",
+            "powershell -c Set-MpPreference -DisableRealtimeMonitoring 1",
+            "Set-MpPreference \u{2013}DisableRealtimeMonitoring $true",
+            "x; Add-MpPreference -ExclusionExtension .exe",
+        ] {
+            assert!(windows_deny_text(t), "{t}");
+        }
+        for t in [
+            "powershell -ExecutionPolicy Bypass -File build.ps1",
+            "powershell -ExecutionPolicy Bypass -File build.ps1 -e prod",
+            "powershell -NoProfile build.ps1 -e prod",
+            "pwsh -NoProfile -Command Get-Content x.txt -Encoding utf8",
+            "powershell -ep bypass -Command Out-File x.txt -enc utf8",
+            "powershell -Version 5.1 -NoExit",
+            "the powershell -ExecutionPolicy switch",
+            "Get-MpPreference",
+            "Set-MpPreference -SignatureUpdateInterval 4",
+            "Remove-MpPreference -ExclusionPath C:\\x",
+            "Start-Process notepad",
+            "Start-Process cmd",
+            "Start-Process powershell -ArgumentList '-NoProfile -File build.ps1'",
+            "Start-Process cmd -ArgumentList '/c dir'",
+            "start chrome https://example.com",
+            "Start-Process pwsh -ArgumentList '-File build.ps1 -e prod'",
+        ] {
+            assert!(!windows_deny_text(t), "{t}");
+        }
     }
 
     /// `unit` repeated to exactly 2,000 characters, the `type` cap

@@ -310,9 +310,9 @@ public final class ClientSession {
         appObservers.removeAll()
         capturing = true  // no more retries
         capturer?.stop()
-        // Electron apps asked for their accessibility tree go back as they
-        // were: here, not on a capture restart inside the session.
-        if capturer != nil { SecureFieldMask.restoreElectronAccessibility() }
+        // Electron apps and browsers asked for their accessibility tree go
+        // back as they were: here, not on a capture restart inside the session.
+        if capturer != nil { SecureFieldMask.restoreManualAccessibility() }
         tap?.stop()
         stateTimer?.invalidate()
         blankTimer?.invalidate()
@@ -703,7 +703,7 @@ public final class ClientSession {
         framesHeld = why.map { ($0, since) }
         if let why {
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
-            overlay?.model.showError(why == .noAccess ? "Allow Accessibility to share the screen" : "Screen paused: a password field")
+            overlay?.model.showError(why.overlayText)
         } else {
             events.log("frames flow again")
         }

@@ -109,7 +109,10 @@ above are fully tested on macOS.
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry.
+to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
+`bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
+folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
+and `freefall-windows` both work by name in a new terminal (public #1105).
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the
@@ -128,7 +131,9 @@ to start it on loopback, and `freefall.cmd`, the Start menu entry.
   `packaging/check-msi.ps1` on the runner after the build. It installs the
   MSI silently and checks the Apps and features entry (name, version,
   publisher, uninstall command), the Start menu entry and its target, the
-  installed files, and that the installed brain imports. Then it uninstalls
+  installed files, that the installed brain imports, and, with the PATH a
+  new terminal gets, that `freefall-brain.cmd` and `freefall-windows` are
+  found by name and the brain starts by name. Then it uninstalls
   and checks that the entry, the Start menu entry and the folder are gone.
 
 - **Signed Python.** Windows Smart App Control, which runs only signed or
