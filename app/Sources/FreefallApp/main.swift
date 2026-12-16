@@ -307,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
         state.brain.stop()  // only stops a brain this app started
+        SecureFieldMask.restoreElectronAccessibility()  // Electron apps go back as they were
     }
 
     /// "Screen → OpenAI" next to the icon while frames stream, with the full

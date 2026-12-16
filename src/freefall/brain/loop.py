@@ -164,6 +164,15 @@ class BrainConfig:
     # refused here with feedback, and the rest of that turn is skipped: its
     # typing would land in the target app instead.
     background: bool = False
+    # The longest a run waits while the client holds screen frames (it
+    # cannot hide a password field, or Accessibility is off) before it stops
+    # and names the cause.
+    frames_held_max_s: float = 30.0
+    # Drive in Private mode (one shared app): keys go to that app's pid, so
+    # system shortcuts and screenshot chords would do nothing or, posted to
+    # the system, reach another app or copy the whole screen. Refused here
+    # like Background's, with the rest of that turn.
+    private_drive: bool = False
 
 
 # Shortcuts the system handles, not the app in front, per platform. Key names
@@ -190,6 +199,22 @@ GLOBAL_COMBOS = {
         {"option", "f2"},
     ],
 }
+
+
+# macOS screenshot chords: cmd+shift+3/4/5 save or (with control) copy
+# the whole screen or a part of it, outside the shared app.
+SCREENSHOT_COMBOS = [{"cmd", "shift", k} | c for k in ("3", "4", "5") for c in (set(), {"control"})]
+
+
+def private_drive_shortcut(cmd: Command, platform: str | None = None) -> bool:
+    """True for a `press` Private Drive refuses: a system-wide shortcut, or
+    on macOS a screenshot chord."""
+    if global_shortcut(cmd, platform):
+        return True
+    if cmd.verb != "press" or resolve_platform(platform) != "macos":
+        return False
+    keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k for k in cmd.args["keys"]}
+    return keys in SCREENSHOT_COMBOS
 
 
 def global_shortcut(cmd: Command, platform: str | None = None) -> bool:
@@ -247,6 +272,7 @@ class FrameSource(Protocol):
     def newest(self) -> Frame | None: ...
     async def wait_first(self, timeout: float = 5) -> Frame | None: ...
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
+    async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None: ...
 
 
 class CommandSink(Protocol):
@@ -286,8 +312,13 @@ class Brain:
         elements=None,
         app_notes=None,
         front_app: FrontApp | None = None,
+        frames_held: Callable[[], tuple[str, float] | None] | None = None,
     ):
         self.provider = provider
+        # (reason, brain time the hold was reported) while the client holds
+        # screen frames, else None (server/session.py). No turn plans on, and
+        # no done is judged from, a frame that arrived before the hold.
+        self.frames_held = frames_held
         # Reads and activates the frontmost app (act/focus.py); the CLI sets
         # it in live mode. None: keyboard lines are never refocused.
         self.front_app = front_app
@@ -528,6 +559,12 @@ class Brain:
             and (self._refused_turn or global_shortcut(cmd, self.cfg.platform))
         ):
             return True
+        if (
+            self.cfg.private_drive
+            and not self._releasing
+            and (self._refused_turn or private_drive_shortcut(cmd, self.cfg.platform))
+        ):
+            return True
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
 
     def _not_run(self, cmd: Command) -> None:
@@ -548,6 +585,17 @@ class Brain:
                 self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line was refused)")
             else:
                 self._refused_turn = True
+                if self.cfg.private_drive:
+                    self.confirmed.append(f"{cmd.as_written} (refused: private mode)")
+                    self.feedback.append(
+                        f"{cmd.as_written} refused: in Private mode keys go only to the shared app, so system "
+                        "shortcuts (app search, the app switcher) and screenshots do nothing. Work inside the "
+                        "shared app. The rest of that turn was skipped."
+                    )
+                    self.print(f"  REFUSED {cmd.raw}: private mode")
+                    self._log("private_refused", line=cmd.raw)
+                    self._finish_timing(timing)
+                    return
                 self.confirmed.append(f"{cmd.as_written} (refused: background mode)")
                 can_open = self.cfg.app_client and resolve_platform(self.cfg.platform) == "macos"
                 how = (
@@ -1480,6 +1528,31 @@ class Brain:
             timing.extra["app_frame_seq"] = f.seq
 
     # ------------------------------------------------------------------- turn
+    async def _wait_frames(self) -> str | None:
+        """While the client holds screen frames, no turn starts: the newest
+        frame is from before the hold and may be stale. Once frames flow
+        again, wait for one newer than the hold. Returns the reason when the
+        run gives up (frames_held_max_s, or a stop)."""
+        held = self.frames_held() if self.frames_held else None
+        if held is None:
+            return None
+        reason, since = held
+        self.print(f"waiting: the app is holding screen frames ({reason})")
+        self._log("frames_held", reason=reason)
+        deadline = self.clock.now() + self.cfg.frames_held_max_s
+        while (held := self.frames_held()) is not None:
+            reason, since = held
+            if self.clock.now() >= deadline or self.killswitch.stopped:
+                return reason
+            await asyncio.sleep(0.1)
+        # Arrival time, not seq: a capture restart numbers frames from 1 again.
+        # A hold that cleared just before the deadline still gets a fair wait.
+        fresh = await self.ring.wait_for(lambda f: f.t > since, max(2.0, deadline - self.clock.now()))
+        return None if fresh is not None else reason
+
+    def _frames_held_now(self) -> bool:
+        return self.frames_held is not None and self.frames_held() is not None
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self.ring.latest(self.cfg.frames_per_turn)
@@ -1953,6 +2026,8 @@ class Brain:
 
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
+        if self._frames_held_now():
+            return None  # the newest frame may be stale; the turn waits for a fresh one
         frame = self.ring.newest()
         if frame is None:
             return None
@@ -1976,6 +2051,9 @@ class Brain:
             self._log("done_check", ok=False, reason=why)
             self.feedback.append(f"You wrote done, but {why}. Check the screen and continue, or say what went wrong.")
             return 0.0
+        if self._frames_held_now() and (why := await self._wait_frames()) is not None:
+            self.print(f"done not judged: the app is holding screen frames ({why})")
+            return None
         frame = self.ring.newest()
         if frame is None:
             return None
@@ -2024,7 +2102,10 @@ class Brain:
                 self.tasks.activate(self.note_task_id)
         first = await self.ring.wait_first(timeout=5.0)
         if first is None:
-            return RunResult("error", error="no frames captured (Screen Recording permission?)")
+            return RunResult(
+                "error",
+                error="no frames captured (Screen Recording permission? The Mac app also holds frames while Accessibility is off or a focused password field cannot be hidden)",
+            )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
@@ -2048,6 +2129,10 @@ class Brain:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
                 self.feedback.append("The user interrupted; re-check the screen before acting.")
+            if (why := await self._wait_frames()) is not None:
+                result.status, result.error = "error", f"the app stopped sending the screen: {why}"
+                self.print(f"stopped: {result.error}")
+                break
             turn += 1
             early = None
             if (

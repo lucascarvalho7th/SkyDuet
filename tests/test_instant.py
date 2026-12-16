@@ -20,7 +20,7 @@ from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
 from freefall.server.session import HEADER
 from brain_host import as_brain_host
-from ws_test_server import APP_OWNER_TOKEN, socket_dir, ws_connection
+from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
 
 # ------------------------------------------------------------------ grammar
@@ -323,7 +323,7 @@ async def client(mode="dry-run", **cfg):
                 mode=mode,
                 modes=["dry-run", "background", "drive"],
                 drive_consent=True,
-                owner_token=APP_OWNER_TOKEN,
+                **owner_fields(),
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
             )
             await until(ws, "computer.label.updated", label="Listening")

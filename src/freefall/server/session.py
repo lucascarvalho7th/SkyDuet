@@ -281,6 +281,14 @@ class Session:
         # started the brain (Hub.is_owner, public #958). Only the owner may
         # loosen the brain's own settings; others can only tighten them.
         self.owner = False
+        # (reason, brain time it was reported) while the client holds screen
+        # frames because it cannot hide a password field or has no
+        # Accessibility access (client.state frames_held). Turns and Live
+        # actions wait: the newest frame may be stale.
+        self.frames_held: tuple[str, float] | None = None
+        # The brain's half of the owner proof (Hub.owner_proof), sent back in
+        # session.created so the app knows this is the brain it started.
+        self.owner_proof = None
         # The client's OS from session.create (macos, windows, linux); None
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
@@ -436,6 +444,7 @@ class Session:
             # "your voice stays on this Mac" only when its brain reports this.
             voice_local=voice_stays_local(self.cfg),
             **({"routines": True} if "routines" in self.capabilities else {}),
+            **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
         if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
@@ -687,6 +696,9 @@ class Session:
                     raise ValueError("invalid held keys")
                 # A report without ax_focus means nothing is focused (or the
                 # client cannot tell): never keep an older focus.
+                # Checked first: a malformed hold rejects the whole report,
+                # never half of it.
+                self.note_frames_held(d.get("frames_held"))
                 self.state.pop("ax_focus", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
@@ -851,6 +863,7 @@ class Session:
             elements=self.elements if self.target_app and not self.local else None,
             app_notes=AppNotes.in_data_dir(cfg.data_dir) if self.app_notes and getattr(cfg, "data_dir", "") else None,
             telemetry=self.telemetry,
+            frames_held=lambda: self.frames_held,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
@@ -864,6 +877,7 @@ class Session:
                 platform=self.platform,
                 app_client=not self.local,
                 background=self.mode == "background",
+                private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
@@ -984,6 +998,20 @@ class Session:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
+
+    def note_frames_held(self, reason):
+        """client.state's frames_held: a short reason while the client holds
+        frames, absent once they flow again. Frames that arrived before now
+        (brain time) may be stale."""
+        if reason is None:
+            self.frames_held = None
+            return
+        if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
+            raise ValueError("invalid frames_held")
+        self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
+
+    def held_message(self):
+        return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
 
     async def fresh(self):
         if self.fresh_after is not None:
@@ -1334,6 +1362,9 @@ class Session:
             self.validate_mode(self.mode)
             if self.live is not None and scripted(self.live.backend.name) and not self.scripted_ok(self.mode):
                 return ["denied: " + DryRunOnly.MESSAGE]
+            if self.frames_held is not None:
+                # The last frame may be stale: nothing acts on it.
+                return [self.held_message()]
             await self.fresh()
             try:
                 return await self.brain().raw(lines)
@@ -1447,6 +1478,9 @@ class Session:
             ).start()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")
+        if op in ("act", "observe", "decide") and self.frames_held is not None:
+            # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
+            raise ValueError(self.held_message())
         match op:
             case "observe":
                 if not await self.ring.wait_first():

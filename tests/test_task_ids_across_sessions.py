@@ -17,7 +17,7 @@ import json
 from contextlib import asynccontextmanager
 
 from test_server import send, until
-from ws_test_server import APP_OWNER_TOKEN, socket_dir, ws_connection
+from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connection
 
 from freefall.config import Config
 from freefall.server import Hub
@@ -53,7 +53,7 @@ async def app_session(hub, tmp, name):
     """The app connected: one session for as long as the block runs."""
     before = set(hub.sessions)
     async with ws_connection(hub.websocket, f"{tmp}/{name}") as ws:
-        await send(ws, "session.create", mode="dry-run", modes=["dry-run"], owner_token=APP_OWNER_TOKEN)
+        await send(ws, "session.create", mode="dry-run", modes=["dry-run"], **owner_fields())
         await until(ws, "session.created", brain="freefall/0.2")
         (s,) = set(hub.sessions) - before
         yield ws, s

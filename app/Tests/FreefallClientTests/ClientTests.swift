@@ -149,7 +149,34 @@ import Testing
         let out = e.execute(.type(text: "hello"), mapping: nil)
         #expect(out.ok && out.via == "hid-events")
         #expect(poster.log.contains { $0.0.kind == .unicode && $0.0.text == "hello" })
-        #expect(poster.log.allSatisfy { $0.1 == .system })
+        // Keys go to the shared app's process, never the HID stream: a panel
+        // that takes keyboard focus (Spotlight, the emoji picker) or a system
+        // shortcut (a screenshot) never gets them.
+        #expect(poster.log.allSatisfy { $0.1 == .process(42) })
+    }
+
+    @Test func privateDriveSendsShortcutsToTheSharedAppOnly() {
+        let (e, poster) = privateDrive(front: { 42 })
+        for keys in [["cmd", "control", "shift", "3"], ["cmd", "space"], ["cmd", "v"]] {
+            #expect(e.execute(.press(keys: keys), mapping: nil).ok)
+        }
+        #expect(!poster.log.isEmpty && poster.log.allSatisfy { $0.1 == .process(42) })
+    }
+
+    @Test func privateDriveReleasesHeldKeysWhereTheyWentDown() {
+        var front: pid_t = 42
+        let (e, poster) = privateDrive(front: { front })
+        #expect(e.execute(.hold(key: "shift"), mapping: nil).ok)
+        #expect(e.held.keys == ["shift"])
+        // Another app comes forward before the next key: nothing is typed,
+        // and the shift an earlier line held goes up in the shared app.
+        front = 999
+        let out = e.execute(.type(text: "x"), mapping: nil)
+        #expect(!out.ok && out.error == Executor.keysOffTarget)
+        #expect(e.held.isEmpty)
+        #expect(!poster.log.contains { $0.0.kind == .unicode })
+        #expect(poster.log.contains { $0.0.kind == .keyUp && $0.0.key == "shift" && $0.1 == .process(42) })
+        #expect(poster.log.allSatisfy { $0.1 == .process(42) })
     }
 
     @Test func wholeScreenDriveKeepsTypingIntoWhateverIsInFront() {
