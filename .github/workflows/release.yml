@@ -116,6 +116,9 @@ jobs:
       - name: System packages (PipeWire headers, clang)
         if: steps.has.outputs.appimage == 'true'
         run: |
+          # Nothing comes from the runner's preinstalled packages.microsoft.com
+          # source; drop it so an outage there cannot fail apt-get update.
+          { grep -rls 'packages\.microsoft\.com' /etc/apt/sources.list.d || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev clang file
       - name: Rust toolchain (pinned)
