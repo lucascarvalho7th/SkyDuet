@@ -43,6 +43,7 @@ from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, 
 from . import routines
 
 HEADER = struct.Struct(">BdI")
+OVERLAY_CHARS = 40  # the app's overlay label (CompanionNotice.limit)
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
@@ -115,6 +116,11 @@ def insert_text(text):
     words = text.split()
     clean = ("".join(ch for ch in w if unicodedata.category(ch) not in ("Cc", "Cf")) for w in words)
     return " ".join(w for w in clean if w)
+
+
+def _fit(*lines: str) -> str:
+    """The first line that fits the app's overlay (OVERLAY_CHARS)."""
+    return next((line for line in lines if len(line) <= OVERLAY_CHARS), lines[-1][:OVERLAY_CHARS])
 
 
 def _transcription_error(spec: str, exc: Exception) -> str:
@@ -590,33 +596,40 @@ class Session:
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
-            self.last_error = str(exc)
-            await self.emit(
-                "error",
-                code="audio",
-                message=f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
+            await self.audio_error(
+                _fit(
+                    f"No key for {exc.vendor_label} speech. See Settings.",
+                    f"No {exc.vendor_label} speech key. See Settings.",
+                    "No speech key. See Settings.",
+                ),
+                f"No key for {exc.vendor_label} speech to text. Add it in Settings > Models, or pick "
                 "a speech model on this Mac in Settings > Voice. You can still type.",
             )
         except AudioTooLong as exc:
             # DeepSeek takes 120 s at most: say so instead of failing silently.
-            self.last_error = str(exc)
-            await self.emit(
-                "error",
-                code="audio",
-                message=f"That was {math.ceil(exc.seconds)} s of speech; {exc.vendor_label} transcribes at most "
+            await self.audio_error(
+                f"Too long ({math.ceil(exc.seconds)} s). Say it in parts.",
+                f"That was {math.ceil(exc.seconds)} s of speech; {exc.vendor_label} transcribes at most "
                 f"{exc.limit_s:.0f} s at a time. Nothing was sent. Say it in shorter parts, or type it.",
             )
         except LocalSpeechError as exc:
-            self.last_error = str(exc)
-            await self.emit("error", code="audio", message=str(exc))
+            await self.audio_error(_fit(str(exc), "Speech model not ready. See Settings."), exc.detail)
         except MissingKey as exc:
             # Speech was recognized; the model has no key. Same code and words
             # as a typed request, so the app can send the user to Settings.
             self.last_error = str(exc)
             await self.emit("error", code="missing_key", message=str(exc))
         except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"[:300]  # local only, for logs and benches
-            await self.emit("error", code="audio", message=failure or _transcription_error(self.cfg.stt, exc))
+            await self.audio_error(
+                failure or _transcription_error(self.cfg.stt, exc), f"{type(exc).__name__}: {exc}"[:300]
+            )
+
+    async def audio_error(self, short: str, detail: str) -> None:
+        """A push-to-talk failure: `short` is the whole line the app's overlay
+        shows (at most OVERLAY_CHARS), `detail` the reason, kept for brain.log."""
+        self.last_error = detail
+        log(f"push to talk: {short} {redact(detail)}" if detail != short else f"push to talk: {short}")
+        await self.emit("error", code="audio", message=short)
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -650,6 +663,9 @@ class Session:
                             and cap <= ts
                         ):
                             f.meta["captured"] = float(cap)
+                        # The JPEG comes first: until this arrives, _settle
+                        # cannot tell whether the frame says when it was captured.
+                        f.meta["meta_received"] = True
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -657,10 +673,9 @@ class Session:
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
-                    await self.emit(
-                        "error",
-                        code="audio",
-                        message=f"That push to talk ran past {MAX_TALK_S} s, the most Freefall transcribes at a "
+                    await self.audio_error(
+                        f"Over {MAX_TALK_S} s. Say it in parts.",
+                        f"That push to talk ran past {MAX_TALK_S} s, the most Freefall transcribes at a "
                         "time. Nothing was sent. Say it in shorter parts, or type it.",
                     )
                     return
