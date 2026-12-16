@@ -53,20 +53,33 @@ def test_every_python_org_binary_needs_its_exact_signer():
     # runtime DLLs, which Microsoft signs.
     assert "Get-AuthenticodeSignature" in SCRIPT and '$sig.Status -eq "Valid"' in SCRIPT
     assert '$PsfName = "Python Software Foundation"' in SCRIPT
-    assert '$MsName = "Microsoft Windows Software Compatibility Publisher"' in SCRIPT
     assert '$MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")' in SCRIPT
     assert "$cn -ceq $PsfName -and $PsfThumbprints -ccontains $thumb" in SCRIPT
-    assert "$cn -ceq $MsName -and $thumb -ceq $MsThumbprint" in SCRIPT
+    assert "$MsSigners.ContainsKey($thumb) -and $cn -ceq $MsSigners[$thumb]" in SCRIPT
     assert (
         "-notmatch" not in SCRIPT
         and "-match " not in SCRIPT
         and "-like" not in SCRIPT.split("$PeFilter", 1)[1].split('Write-Host "3/4')[0]
     )
     psf = re.search(r"\$PsfThumbprints = @\((.*?)\n\)", SCRIPT, re.S).group(1)
-    thumbs = re.findall(r'"([0-9A-F]+)"', psf) + [re.search(r'\$MsThumbprint = "([0-9A-F]+)"', SCRIPT).group(1)]
-    assert len(thumbs) == 4 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
+    ms = dict(re.findall(r'"([0-9A-F]+)" = "([^"]+)"', re.search(r"\$MsSigners = @\{(.*?)\n\}", SCRIPT, re.S).group(1)))
+    thumbs = re.findall(r'"([0-9A-F]+)"', psf) + list(ms)
+    assert len(thumbs) == 5 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
+    # The runtime DLLs' own signature, and the Windows system catalog's that a
+    # Windows runner reported for vcruntime140_1.dll (public msi job, 49a36d7).
+    assert ms == {
+        "2650247AC56048BC7928663C02733D25898A1D6E": "Microsoft Windows Software Compatibility Publisher",
+        "AD714D3C4B2B794A95441375C954130E9109EF4C": "Microsoft Windows",
+    }
     for ext in (".exe", ".dll", ".pyd"):
         assert f'"{ext}"' in SCRIPT
+
+
+def test_every_signature_mismatch_is_listed_before_failing():
+    check = SCRIPT.split("$Unexpected = @()", 1)[1].split('Write-Host "3/4')[0]
+    loop, after = check.split("if ($Unexpected.Count -gt 0)", 1)
+    assert "throw" not in loop, "the loop must collect every mismatch, not stop at the first"
+    assert "foreach ($line in $Unexpected) { Write-Host" in after and "throw" in after
 
 
 def test_dependencies_install_from_the_windows_hash_lock():

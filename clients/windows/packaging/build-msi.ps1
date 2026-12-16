@@ -74,38 +74,52 @@ $Python = Join-Path $PyDir "python.exe"
 if (-not (Test-Path -LiteralPath $Python)) { throw "the archive has no python.exe (use the embed-amd64 zip)" }
 # Every executable file python.org ships must carry a valid signature from an
 # exact, expected signer: that is what Smart App Control lets run. The two
-# Visual C++ runtime DLLs are Microsoft's (signed as "Microsoft Windows
-# Software Compatibility Publisher"); everything else is the Python Software
-# Foundation's, under one of the certificates python.org used for this
-# release. Signers are matched by certificate thumbprint (SHA-1, as Windows
-# reports it) and by exact common name, never by substring. A version bump can
-# change them: the error names the file, the signer and its thumbprint.
+# Visual C++ runtime DLLs are Microsoft's; everything else is the Python
+# Software Foundation's, under one of the certificates python.org used for
+# this release. Signers are matched by certificate thumbprint (SHA-1, as
+# Windows reports it) and by exact common name, never by substring. The
+# SHA-256 pin on the archive above is what fixes the files themselves.
+# A version bump can change the signers: the error names every file that did
+# not match, with its signer and thumbprint.
 $PsfName = "Python Software Foundation"
 $PsfThumbprints = @(
   "BC3C0F36FC89EE2CAB2F6A91C724C8C0DB625032",  # python.exe, the core DLLs and the .pyd files
   "D168B1A7474EF0190D23B7CABEB4482986ED73F6",  # libcrypto-3.dll, libssl-3.dll
   "36168EE17C1A240517388540C903BB6717DD2563"   # libffi-8.dll
 )
-$MsName = "Microsoft Windows Software Compatibility Publisher"
-$MsThumbprint = "2650247AC56048BC7928663C02733D25898A1D6E"
+# Microsoft's signer for the runtime DLLs, as exact (thumbprint, name) pairs.
+# The file's own signature is "Microsoft Windows Software Compatibility
+# Publisher". Windows ships the same runtime DLLs, and on a Windows runner
+# Get-AuthenticodeSignature reported the system catalog's "Microsoft Windows"
+# signature for vcruntime140_1.dll instead. Either one is accepted.
+$MsSigners = @{
+  "2650247AC56048BC7928663C02733D25898A1D6E" = "Microsoft Windows Software Compatibility Publisher"  # embedded
+  "AD714D3C4B2B794A95441375C954130E9109EF4C" = "Microsoft Windows"  # Windows system catalog
+}
 $MsFiles = @("vcruntime140.dll", "vcruntime140_1.dll")
 $PeFilter = { $_.Extension -in @(".exe", ".dll", ".pyd") }
 $SimpleName = [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName
 $PyBinaries = @(Get-ChildItem -LiteralPath $PyDir -Recurse -File | Where-Object $PeFilter)
 if ($PyBinaries.Count -lt 10) { throw "too few binaries in the embeddable Python ($($PyBinaries.Count))" }
+$Unexpected = @()
 foreach ($f in $PyBinaries) {
   $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
   $cert = $sig.SignerCertificate
   $cn = if ($cert) { $cert.GetNameInfo($SimpleName, $false) } else { "" }
   $thumb = if ($cert) { $cert.Thumbprint.ToUpperInvariant() } else { "" }
   if ($MsFiles -ccontains $f.Name -and $f.DirectoryName -eq $PyDir) {
-    $ok = $sig.Status -eq "Valid" -and $cn -ceq $MsName -and $thumb -ceq $MsThumbprint
+    $ok = $sig.Status -eq "Valid" -and $MsSigners.ContainsKey($thumb) -and $cn -ceq $MsSigners[$thumb]
   } else {
     $ok = $sig.Status -eq "Valid" -and $cn -ceq $PsfName -and $PsfThumbprints -ccontains $thumb
   }
   if (-not $ok) {
-    throw "$($f.Name) in the embeddable Python has an unexpected signature: status $($sig.Status), signer '$cn', thumbprint $thumb"
+    $Unexpected += "$($f.Name): status $($sig.Status), signer '$cn', thumbprint $thumb"
   }
+}
+if ($Unexpected.Count -gt 0) {
+  # Every file at once, so one run shows all of them.
+  foreach ($line in $Unexpected) { Write-Host "unexpected signature: $line" }
+  throw "$($Unexpected.Count) file(s) in the embeddable Python have an unexpected signature: $($Unexpected -join '; ')"
 }
 # The ._pth file is the whole sys.path of an embeddable Python (environment
 # variables and the registry are ignored). Add site-packages for the brain and

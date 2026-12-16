@@ -118,8 +118,11 @@ to start it on loopback.
   `.exe`, `.dll` and `.pyd` in it has a valid signature from an exact,
   expected signer, matched by certificate thumbprint and common name: the
   Python Software Foundation for everything except `vcruntime140.dll` and
-  `vcruntime140_1.dll`, which are Microsoft's ("Microsoft Windows Software
-  Compatibility Publisher").
+  `vcruntime140_1.dll`, which are Microsoft's: their own signature ("Microsoft
+  Windows Software Compatibility Publisher"), or the Windows system catalog's
+  ("Microsoft Windows"), which Windows can report instead because it ships the
+  same DLLs. The SHA-256 pin on the archive fixes the files themselves. A
+  failed check lists every file that did not match.
 - **Hash-locked dependencies,** as the macOS DMG does: every dependency is an
   exact pin in `pyproject.toml` (with `pywin32`, mcp's Windows-only
   dependency, under a `sys_platform == 'win32'` marker), installed from
