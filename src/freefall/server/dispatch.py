@@ -409,6 +409,32 @@ class SessionBrain(Brain):
         else the app the client reports in front."""
         return self.executor.s.target_app or self.frontmost_app()
 
+    def clicks_keep_app(self):
+        """Keys go to the target's process whatever a click hits: Background
+        mode with a target app, or Private capture (Drive posts keys to the
+        target's pid there). In Drive with Screen capture, or without a
+        target, keys follow the app in front or the app last pointed at, and a
+        click on a covered part of a window moves them."""
+        s = self.executor.s
+        return bool(s.target_app) and (s.mode == "background" or bool(s.private_capture))
+
+    async def front_bundle(self):
+        """The bundle id the client reports for the app input goes to
+        (client.state `frontmost_bundle`: in Private mode the target's, only
+        while it is in front). Trusted only from a report whose focus was read
+        after the last command this session sent finished (`after_cmd` is that
+        command): an older one may name Notes while a scroll since sent keys
+        to Slack (a move or scroll does not mark focus as moved). No report
+        that fresh: None, and Return asks."""
+        s = self.executor.s
+        bundle = s.state.get("frontmost_bundle")
+        if not isinstance(bundle, str) or len(bundle) > 255 or self.client_focus() is None:
+            return None
+        focus = s.state.get("ax_focus")
+        if not isinstance(focus, dict) or _cmd_serial(focus.get("after_cmd")) != s.serial:
+            return None
+        return bundle
+
     def _note_focus_moved(self):
         # Kept on the session, not this brain: each task (and each Insert)
         # gets a new brain, and the client's report may predate any of them.

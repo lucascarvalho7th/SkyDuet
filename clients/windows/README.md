@@ -14,7 +14,10 @@ Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). The client
 prints what it shares before the first frame, and Windows draws its yellow
-capture border around it while the run lasts. Esc twice stops everything.
+capture border around it while the run lasts. `--private WindowsTerminal` is
+refused: its tabs can hold other programs, so the agent could see or type into
+the wrong one. Start a shell in a console window of its own (`conhost.exe
+powershell`) and name the shell. Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task
 is done, when you stopped it with Esc twice, or when there was no `--text`
@@ -113,6 +116,19 @@ to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
 `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).
+
+- **Started by hand.** `freefall-windows` run from a terminal, without
+  `--fake`, starts the bundled brain itself when nothing listens at `--brain`
+  (public #1213: it used to stop at "connection refused"). It finds the brain
+  one folder above its own `bin\` (`brain\python\python.exe`), runs it the
+  way `freefall-brain.cmd` does on the `--brain` port, waits up to a minute
+  for it to listen, prints its notes (a missing model key, for one), and
+  stops it when the run ends; the brain also exits when the client's pipe to
+  it closes. If the brain exits before it listens, never listens, or dies
+  during the run, the error ends with the brain's own output, one `brain:`
+  line each. A brain that already listens is used as is. `--fake` never
+  starts one (it is the Start menu entry's check), and a client outside an
+  install adds how to start a brain to "cannot reach the brain".
 
 - **What a user sees.** The installer shows the license, its progress and a
   last page that says where Freefall was installed and that it is in the

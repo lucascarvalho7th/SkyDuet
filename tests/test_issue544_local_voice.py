@@ -4,6 +4,8 @@ must name the cause within the app's 40-character error bubble."""
 import asyncio
 import socket
 
+from test_voice_local import CONNECT_FAILS
+
 from freefall.config import Config
 from freefall.server.session import Session
 
@@ -34,4 +36,5 @@ def test_push_to_talk_without_local_whisper_names_the_missing_server(monkeypatch
     assert message == "No local Whisper server. See Settings."
     assert len(message) <= 40  # the whole hint fits the app's overlay
     assert "Cannot transcribe" not in message
-    assert f"No local Whisper server answers at 127.0.0.1:{port} (ConnectError)" in last_error
+    # Windows times out on a closed loopback port; macOS and Linux refuse the connection.
+    assert any(f"No local Whisper server answers at 127.0.0.1:{port} ({e})" in last_error for e in CONNECT_FAILS)

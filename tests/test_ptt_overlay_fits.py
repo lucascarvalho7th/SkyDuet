@@ -12,7 +12,7 @@ import socket
 import httpx
 import pytest
 from test_server import HEADER, client, send, until
-from test_voice_local import FakeWhisper, offline  # noqa: F401  (fixture)
+from test_voice_local import CONNECT_FAILS, FakeWhisper, offline  # noqa: F401  (fixture)
 
 from freefall.audio import stt as stt_mod
 from freefall.audio.local_speech import NO_RUNTIME, LocalSpeechError
@@ -84,7 +84,8 @@ def test_no_local_whisper_server_fits_and_logs_the_detail(offline, monkeypatch, 
     assert len(err["message"]) <= LIMIT
     # The detail is in brain.log (stderr) and last_error, not in the overlay.
     log = capsys.readouterr().err
-    assert f"No local Whisper server answers at 127.0.0.1:{port} (ConnectError)" in log
+    # Windows times out on a closed loopback port; macOS and Linux refuse the connection.
+    assert any(f"No local Whisper server answers at 127.0.0.1:{port} ({e})" in log for e in CONNECT_FAILS)
     assert f"127.0.0.1:{port}" in last_error and "Settings > Voice" in last_error
 
 

@@ -41,6 +41,8 @@ from freefall.decide.local import LocalDecider, risk_level
 from freefall.decide import base as dq
 
 SPANISH = "Abre una pestaña nueva."
+# How a connection to a closed loopback port fails: refused, or timed out on Windows.
+CONNECT_FAILS = ("ConnectError", "ConnectTimeout")
 
 
 # ------------------------------------------------------------------ fixtures
@@ -345,7 +347,8 @@ def test_no_server_message_names_only_the_loopback_host_and_port(offline, monkey
     with pytest.raises(LocalSpeechError) as exc:
         asyncio.run(make_stt(cfg.stt, cfg).transcribe(b"\0\0" * 1600, 16000))
     message = str(exc.value) + " " + exc.value.detail
-    assert f"127.0.0.1:{port} (ConnectError)" in message
+    # Windows times out on a closed loopback port; macOS and Linux refuse the connection.
+    assert any(f"127.0.0.1:{port} ({e})" in message for e in CONNECT_FAILS)
     assert "someone" not in message and "sk-local" not in message and "token" not in message
 
 
