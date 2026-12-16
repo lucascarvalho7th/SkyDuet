@@ -74,7 +74,7 @@ clean:
 # .venv for tests only.
 CLIENTS := clients/Cargo.toml
 
-.PHONY: venv test-all test-brain test-protocol test-gate-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
+.PHONY: venv test-all test-brain test-protocol test-gate-parity test-lines-parity test-clients test-windows check-windows test-linux test-macos build-clients check-linux e2e-linux appimage-linux
 
 # The Windows backends type-check from any OS: `rustup target add
 # x86_64-pc-windows-msvc` for the pinned toolchain first (no linker needed).
@@ -113,6 +113,11 @@ test-protocol: venv
 test-gate-parity: venv
 	$(PY) -m pytest -p no:cacheprovider tests/test_gate_parity_fixture.py
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-gate
+
+# The Rust brain's line parser against the Python parser, the same way.
+test-lines-parity: venv
+	$(PY) -m pytest -p no:cacheprovider tests/test_lines_parity_fixture.py
+	cargo test --locked --manifest-path $(CLIENTS) -p freefall-pycompat -p freefall-lines
 
 test-clients: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) cargo test --locked --manifest-path $(CLIENTS)

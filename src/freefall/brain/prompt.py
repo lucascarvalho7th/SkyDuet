@@ -159,6 +159,7 @@ press #N                  (press a button, link, checkbox, tab or menu item; on 
 type #N "text"            (focus field #N and type into it)
 focus #N                  (focus element #N)
 - Prefer these over coordinates whenever the element you need is in the list: they are faster and do not miss.
+- Elements marked (in open menu), (in open popover), (in open sheet) or (in open dialog) are on top and listed first. When one matches, use it: a control with the same name behind it may be covered.
 - Use coordinates only for things the list does not have. If an element command fails with stale_target, the app changed: use the next turn's list.
 """
 
@@ -219,6 +220,7 @@ How to answer:
 GUIDE_ELEMENT_PROMPT = """
 Element ids (this turn lists the app's accessibility elements as #N):
 point #N "label"          (point at element #N; exact, use it whenever the element is in the list)
+- An element marked (in open menu), (in open popover), (in open sheet) or (in open dialog) is on top: point at it rather than a control with the same name behind it.
 """
 
 # With drawing: the shapes take #N too, and then follow the element.

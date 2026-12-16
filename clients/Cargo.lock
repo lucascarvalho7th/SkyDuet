@@ -491,8 +491,18 @@ name = "freefall-gate"
 version = "0.2.0"
 dependencies = [
  "fancy-regex",
+ "freefall-lines",
+ "freefall-pycompat",
  "regex",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "freefall-lines"
+version = "0.2.0"
+dependencies = [
+ "freefall-pycompat",
  "serde_json",
 ]
 
@@ -515,6 +525,13 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "freefall-pycompat"
+version = "0.2.0"
+dependencies = [
+ "fancy-regex",
 ]
 
 [[package]]

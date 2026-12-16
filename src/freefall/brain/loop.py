@@ -1055,7 +1055,10 @@ class Brain:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
-            self._opened = None if SCHEME.match(cmd.args["text"].strip()) else cmd.args["text"]
+            if SCHEME.match(cmd.args["text"].strip()):
+                self._opened = None
+            else:
+                self._opened = res.opened_app or cmd.args["text"]
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)

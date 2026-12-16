@@ -303,7 +303,13 @@ class WireSink(Executor):
         client_t = (
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
         )
-        return ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+        result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+        observed = reply.get("observed")
+        if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
+            display = observed.get("opened_app")
+            if isinstance(display, str) and display.isprintable() and len(display) <= 256:
+                result.opened_app = display
+        return result
 
 
 # Client refusals the planner can work around. Nothing was posted for any of

@@ -1,7 +1,9 @@
 """Safety gate: allow / confirm / deny every command before it runs.
 
 Order of checks:
-1. Hard deny rules (dangerous shell text, typing into a terminal like `sudo`).
+1. Hard deny rules (dangerous shell text, typing into a terminal like `sudo`,
+   a typed Freefall agent with its checks off). Typing a Freefall command
+   that starts an agent asks.
 2. Always-confirm rules (key combos that delete files, quit an app or close
    a window or tab, send shortcuts, typed text with a line break: it presses Return mid-text, which can send
    a message).
@@ -155,6 +157,81 @@ WINDOWS_DENY_TEXT = re.compile(
         )""",
     re.I | re.X,
 )
+# Characters that type as Return: line feed and carriage return, Enter
+# (U+0003), the other line breaks Python splits lines on (vertical tab, form
+# feed, file/group/record separators, next line) and the Unicode line and
+# paragraph separators.
+LINE_BREAKS = frozenset("\n\r\x03\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+# The same set inside a regex character class.
+_BREAKS = "".join(re.escape(ch) for ch in sorted(LINE_BREAKS))
+
+# Typing a command that starts another Freefall agent (public #63: under
+# --live the model retyped a `freefall run --live --yes-live ...` it saw on
+# screen into a terminal and pressed Return, at risk 0). Such a command asks;
+# one that also turns the new agent's checks off is refused. The CLI accepts
+# flag prefixes, so `--yes` is --yes-live and `--no-c` is --no-confirm. This
+# sees a command typed in one go only: not history recall, an alias, or a
+# command typed in pieces.
+_FREEFALL_AGENT = re.compile(
+    rf"""(?:\A|(?<=[\s;&|(`'"{_BREAKS}]))
+        (?:
+            (?:[\w.~:%$-]*[\\/])*(?:python[\d.]*|py)(?:\.exe)?['"]?(?:\s+-[\w.]+)*
+            \s+-m\s+(?:freefall|freefall)(?:\.cli)?
+          | (?:(?:uvx|pipx\s+run|uv\s+(?:tool\s+)?run)\s+)?
+            (?:['"][^'"{_BREAKS}]*[\\/]|(?:[\w.~:%$-]*[\\/])*)(?:freefall|freefall)(?:-client)?(?:\.exe)?['"]?
+        )
+        \s+(?:run|serve|connect|mcp)\b""",
+    re.I | re.X,
+)
+_COMMAND_LEAD = frozenset(" \t'\"(`")  # skipped back over before a command start (with any \s)
+_COMMAND_END = re.compile(rf"[;&|`){_BREAKS}]")
+# Separators inside quotes (a task text "open Notes (or Pages); then") do not
+# end the command; a line break does.
+_QUOTED = re.compile(rf"""'[^'{_BREAKS}]*'|"[^"{_BREAKS}]*\"""")
+# --yes-live, --no-confirm and their prefixes; connect's --confirmations off
+# and --confirm yes (a headless client then says yes to every confirmation).
+_CHECKS_OFF = re.compile(
+    r"""(?<!\S)(?:--y[\w-]*|--no-c[\w-]*|--confirmations(?:\s+|=)['"]?off\b|--confirm(?:\s+|=)['"]?yes\b)""",
+    re.I,
+)
+
+
+def at_command_position(text: str, start: int) -> bool:
+    """Whether a shell starts a new command at text[start]: the start of the
+    text or of a line (any of LINE_BREAKS: each types as Return), or after
+    ; & | $(, also opening a subshell or backtick substitution there.
+    Mid-sentence Markdown code and prose are not. Linear: one step back per
+    skipped character (a regex search here grew with the square of the input)."""
+    j = start
+    while j > 0 and (text[j - 1] in _COMMAND_LEAD or text[j - 1].isspace()):
+        j -= 1
+    if j == 0 or text[j - 1] in ";&|" or text[j - 1] in LINE_BREAKS:
+        return True
+    if text[j - 1] == "$" and text[j : j + 1] == "(":
+        return True
+    return any(ch in LINE_BREAKS for ch in text[j:start])
+
+
+# A backslash before any character that types as Return continues the command
+# on the next line, so the command is read as one line.
+_CONTINUATION = re.compile(rf"\\[{_BREAKS}]")
+
+
+def starts_freefall_agent(text: str) -> str | None:
+    """'deny' when the text runs a Freefall agent with its checks off,
+    'confirm' when it runs one at all, else None."""
+    found = None
+    for t in dict.fromkeys(_CONTINUATION.sub("", v) for v in (text, normalize_for_deny(text))):
+        masked = _QUOTED.sub(lambda q: re.sub(r"[;&|`)]", " ", q.group()), t)
+        for m in _FREEFALL_AGENT.finditer(t):
+            end = _COMMAND_END.search(masked, m.end())
+            args = t[m.end() : end.start() if end else len(t)]
+            if at_command_position(t, m.start()) and _CHECKS_OFF.search(args):
+                return "deny"
+            found = "confirm"
+    return found
+
+
 # Windows: Shift+Delete deletes files without the Recycle Bin. Locking and
 # Run do not ask; closing does (CLOSE_COMBOS below).
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
@@ -209,11 +286,6 @@ def is_focus_key(cmd: Command) -> bool:
     return cmd.verb == "hold" and cmd.args.get("key") in FOCUS_KEYS
 
 
-# Characters that type as Return: line feed and carriage return, Enter
-# (U+0003), the other line breaks Python splits lines on (vertical tab, form
-# feed, file/group/record separators, next line) and the Unicode line and
-# paragraph separators.
-LINE_BREAKS = frozenset("\n\r\x03\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 MODIFIER_KEYS = {"cmd", "control", "option", "shift", "fn"}
 CHORD_MODIFIERS = {"cmd", "control", "option"}
 
@@ -520,6 +592,11 @@ class SafetyGate:
                 self.platform == "windows" and WINDOWS_DENY_TEXT.search(text)
             ):
                 return Verdict("deny", "dangerous shell text")
+            agent = starts_freefall_agent(text)
+            if agent == "deny":
+                return Verdict("deny", "starts another Freefall agent with its checks off")
+            if agent == "confirm":
+                return Verdict("confirm", "starts another Freefall agent")
             if has_line_break(text):
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")

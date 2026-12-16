@@ -3,7 +3,8 @@
 //! `normalize_for_deny`, `DENY_TEXT` and `WINDOWS_DENY_TEXT` in
 //! `freefall/safety/gate.py`.
 //!
-//! The patterns are Python's own (`pyclass.rs`), translated by `pattern.rs`
+//! The patterns are Python's own (`pypatterns.rs`), translated by
+//! `freefall_pycompat::pattern`
 //! and run on fancy-regex, which backtracks like Python's `re`. fancy-regex
 //! stops after a backtrack limit; a search that hits it, or any other engine
 //! error, denies (fails closed).
@@ -13,8 +14,10 @@ use std::sync::OnceLock;
 use fancy_regex::{Regex as Fancy, RegexBuilder};
 use regex::{Captures, Regex};
 
-use crate::pattern::{Flags, translate};
-use crate::pyclass::{self, WORD};
+use freefall_pycompat::pattern::{Flags, translate};
+use freefall_pycompat::pyclass::WORD;
+
+use crate::pypatterns;
 
 /// fancy-regex's backtrack limit per search (its default is 1 million).
 /// Python's re has none. Past the limit the search denies (fails closed).
@@ -41,8 +44,9 @@ fn deny_re() -> &'static Fancy {
             ignore_case: true,
             multiline: true,
             verbose: false,
+            dotall: false,
         };
-        build(&translate(pyclass::DENY_TEXT, flags))
+        build(&translate(pypatterns::DENY_TEXT, flags))
     })
 }
 
@@ -53,8 +57,9 @@ fn windows_deny_re() -> &'static Fancy {
             ignore_case: true,
             multiline: false,
             verbose: true,
+            dotall: false,
         };
-        build(&translate(pyclass::WINDOWS_DENY_TEXT, flags))
+        build(&translate(pypatterns::WINDOWS_DENY_TEXT, flags))
     })
 }
 

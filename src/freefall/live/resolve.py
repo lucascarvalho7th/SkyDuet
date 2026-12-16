@@ -169,7 +169,9 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if best < threshold:
         return None
     if ordinal is None:
-        s, c = max(scored, key=lambda sc: (sc[0], -sc[1].get("y", 0)))
+        # Equal matches: what sits in an open menu, popover, sheet or dialog
+        # wins (it is on top; the one behind may be covered), then the higher.
+        s, c = max(scored, key=lambda sc: (sc[0], bool(sc[1].get("layer")), -sc[1].get("y", 0)))
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count

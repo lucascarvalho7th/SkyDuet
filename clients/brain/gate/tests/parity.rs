@@ -5,7 +5,10 @@
 //! the Python gate itself: every input the Python test suite fed the rule
 //! layer, every string literal in tests/, mutations of the denied texts,
 //! sweeps of key combinations and of code points in deny templates, and
-//! Python's case-insensitive matching of every letter. Any difference fails.
+//! Python's case-insensitive matching of every letter. Each rule case also
+//! holds what a confirm turns into with confirmations off (`closes`: quit
+//! and close shortcuts still ask), and `reported` holds how the gate names
+//! the client's held keys (`_reported_name`). Any difference fails.
 //! `tests/test_gate_parity_fixture.py` (Python) checks the fixture still
 //! matches the Python gate.
 //!
@@ -21,9 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use fancy_regex::Regex;
+use freefall_gate::keys::reported_name;
 use freefall_gate::pattern::{Flags, translate};
 use freefall_gate::pyclass;
-use freefall_gate::{Command, Platform, Rules, deny_text, normalize_for_deny, windows_deny_text};
+use freefall_gate::{Action, Command, Platform, Rules, Verdict, deny_text, normalize_for_deny, windows_deny_text};
 use serde_json::{Value, json};
 
 /// `tests/pending_rust.json`: rule cases (by input) and texts where Python
@@ -91,9 +95,15 @@ fn rule_entry(c: &Value) -> String {
     e.to_string()
 }
 
+/// The confirm verdict the generator feeds `ordered_verdict` with
+/// confirmations off (`OFF_REASON` in the generator).
+const OFF_REASON: &str = "risk 0.90 >= 0.5";
+
 /// The Rust gate's answers for one rule case: rule_check's [action,
-/// reason], needs_risk_check with mode mutating, and with mode off.
-type RuleOut = (Option<(String, String)>, bool, bool);
+/// reason], needs_risk_check with mode mutating and with mode off, and the
+/// [action, reason] a confirm turns into with confirmations off (a quit or
+/// close shortcut still asks).
+type RuleOut = (Option<(String, String)>, bool, bool, (String, String));
 
 fn rust_rule(c: &Value) -> RuleOut {
     let platform = Platform::parse(c["p"].as_str().unwrap()).unwrap();
@@ -105,34 +115,54 @@ fn rust_rule(c: &Value) -> RuleOut {
         .rule_check(&cmd, &held)
         .map(|v| (v.action.as_str().to_string(), v.reason));
     let r = rules.needs_risk_check(&cmd, &held);
+    let ask = Verdict {
+        action: Action::Confirm,
+        reason: OFF_REASON.into(),
+    };
+    let off = rules.without_confirmations(&cmd, ask, &held);
+    // without_confirmations asks exactly when closes() names the line.
+    let closes = rules.closes(&cmd, &held);
+    assert_eq!(
+        closes.as_deref(),
+        (off.action == Action::Confirm).then_some(off.reason.as_str()),
+        "closes and without_confirmations disagree on {c}"
+    );
+    let off = (off.action.as_str().to_string(), off.reason);
     rules.mode = "off".into();
-    (v, r, rules.needs_risk_check(&cmd, &held))
+    (v, r, rules.needs_risk_check(&cmd, &held), off)
 }
 
 fn python_rule(c: &Value) -> RuleOut {
     let v = c["v"]
         .as_array()
         .map(|v| (v[0].as_str().unwrap().to_string(), v[1].as_str().unwrap().to_string()));
-    (v, c["r"] == 1, c["o"] == 1)
+    let off = match c.get("x").and_then(Value::as_str) {
+        Some(reason) => ("confirm".to_string(), reason.to_string()),
+        None => ("allow".to_string(), format!("{OFF_REASON} (confirmations off)")),
+    };
+    (v, c["r"] == 1, c["o"] == 1, off)
 }
 
 /// Python is the stricter side: at least as strict on every answer and
-/// stricter on one (deny > confirm > no verdict; a risk check > none). Two
-/// rule_check verdicts of the same strength must be the same verdict,
-/// reason included: only a stricter Python verdict may differ.
+/// stricter on one (deny > confirm > no verdict or allow; a risk check >
+/// none). Two verdicts of the same strength (rule_check's, and the one with
+/// confirmations off) must be the same verdict, reason included: only a
+/// stricter Python verdict may differ.
 fn python_stricter_rule(py: &RuleOut, rust: &RuleOut) -> bool {
-    let rank = |v: &Option<(String, String)>| match v.as_ref().map(|v| v.0.as_str()) {
+    let rank = |v: Option<&str>| match v {
         Some("deny") => 2,
         Some("confirm") => 1,
         _ => 0,
     };
-    if rank(&py.0) == rank(&rust.0) && py.0 != rust.0 {
+    let rule_rank = |o: &RuleOut| rank(o.0.as_ref().map(|v| v.0.as_str()));
+    if rule_rank(py) == rule_rank(rust) && py.0 != rust.0 {
         return false;
     }
-    let (p, r) = (
-        [rank(&py.0), py.1 as u8, py.2 as u8],
-        [rank(&rust.0), rust.1 as u8, rust.2 as u8],
-    );
+    if py.3.0 == rust.3.0 && py.3 != rust.3 {
+        return false;
+    }
+    let ranks = |o: &RuleOut| [rule_rank(o), o.1 as u8, o.2 as u8, rank(Some(o.3.0.as_str()))];
+    let (p, r) = (ranks(py), ranks(rust));
     p.iter().zip(&r).all(|(a, b)| a >= b) && p != r
 }
 
@@ -420,6 +450,9 @@ fn rule_layer_matches_python_on_every_case() {
         if got.2 != want.2 {
             what.push(format!("needs_risk_check off rust {}", got.2));
         }
+        if got.3 != want.3 {
+            what.push(format!("confirmations off rust {:?}", got.3));
+        }
         out.diffs.push(format!("{c}: {}", what.join(", ")));
     }
     eprintln!(
@@ -497,6 +530,109 @@ fn pending_entries_still_differ() {
         "remove these from clients/brain/gate/tests/pending_rust.json:\n{}",
         stale.join("\n")
     );
+}
+
+/// `_reported_name` (server/dispatch.py): the client's held-key names as
+/// the gate names them, on the Mac and on Windows, for every key name and
+/// alias in several spellings, and for every swept code point as a
+/// one-character name and as padding around "ctrl".
+#[test]
+fn reported_held_names_match_python() {
+    let f = fixture();
+    let rep = &f["reported"];
+    let mut diffs = vec![];
+    let names = rep["names"].as_array().unwrap();
+    assert!(names.len() > 500, "reported names too few: {}", names.len());
+    for n in names {
+        let sent = n[0].as_str().unwrap();
+        let mac = n[1].as_str().unwrap();
+        let win = n.get(2).and_then(Value::as_str).unwrap_or(mac);
+        for (windows, want) in [(false, mac), (true, win)] {
+            let got = reported_name(sent, windows);
+            if got != want {
+                diffs.push(format!(
+                    "{} windows={windows}: rust {} python {}",
+                    show(sent),
+                    show(&got),
+                    show(want)
+                ));
+            }
+        }
+    }
+    let domain: Vec<char> = ranges(&f["domain"])
+        .into_iter()
+        .flat_map(|(a, b)| a..=b)
+        .filter_map(char::from_u32)
+        .collect();
+    let changed: BTreeMap<u32, &str> = rep["chars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c[0].as_u64().unwrap() as u32, c[1].as_str().unwrap()))
+        .collect();
+    let pad: Vec<u8> = rep["pad"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .map(|d| d.to_digit(16).unwrap() as u8)
+        .collect();
+    for (i, &ch) in domain.iter().enumerate() {
+        let one = ch.to_string();
+        let want = changed.get(&(ch as u32)).copied().unwrap_or(&one);
+        for windows in [false, true] {
+            let got = reported_name(&one, windows);
+            if got != want {
+                diffs.push(format!(
+                    "U+{:04X} windows={windows}: rust {} python {}",
+                    ch as u32,
+                    show(&got),
+                    show(want)
+                ));
+            }
+        }
+        let want = pad[i / 4] >> (i % 4) & 1 == 1;
+        let got = reported_name(&format!("{ch}ctrl{ch}"), false) == "control";
+        if got != want {
+            diffs.push(format!("U+{:04X} around ctrl: rust {got} python {want}", ch as u32));
+        }
+    }
+    eprintln!(
+        "reported-name parity: {} names, {} code points, {} differences",
+        names.len(),
+        domain.len(),
+        diffs.len()
+    );
+    assert!(
+        diffs.is_empty(),
+        "{} differences:\n{}",
+        diffs.len(),
+        diffs[..diffs.len().min(200)].join("\n")
+    );
+}
+
+/// The fixture holds the quit and close keys (#230) on every platform, and
+/// cases where a confirm still asks with confirmations off.
+#[test]
+fn close_cases_are_in_the_fixture() {
+    let f = fixture();
+    let cases = f["cases"].as_array().unwrap();
+    for p in ["macos", "windows", "linux"] {
+        let asks = cases.iter().filter(|c| c["p"] == p && c.get("x").is_some()).count();
+        assert!(asks > 100, "{p}: only {asks} cases still ask with confirmations off");
+    }
+    for (p, keys) in [
+        ("macos", json!(["cmd", "q"])),
+        ("macos", json!(["cmd", "w"])),
+        ("windows", json!(["option", "f4"])),
+        ("windows", json!(["control", "f4"])),
+        ("linux", json!(["control", "w"])),
+        ("linux", json!(["control", "q"])),
+    ] {
+        let found = cases
+            .iter()
+            .any(|c| c["p"] == p && c["c"]["keys"] == keys && c.get("g").is_none() && c.get("h").is_none());
+        assert!(found, "{p} press {keys} missing");
+    }
 }
 
 #[test]
@@ -604,6 +740,8 @@ fn python_classes_and_patterns_are_the_fixture_ones() {
         }
         assert_eq!(body, want, "{name}");
     }
+    let lowered: Vec<(u32, u32)> = ranges(&f["classes"]["lowered"]);
+    assert_eq!(pyclass::LOWERED, lowered.as_slice(), "lowered");
     // Python's \s has U+001C..U+001F, which Rust's \s lacks.
     assert!(pyclass::SPACE.contains('\u{1c}'));
 }

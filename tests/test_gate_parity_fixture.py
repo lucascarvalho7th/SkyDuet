@@ -27,7 +27,7 @@ from freefall.safety import gate as g
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "clients/brain/gate/tests/fixtures/gate_cases.json"
-PYCLASS = ROOT / "clients/brain/gate/src/pyclass.rs"
+PATTERNS = ROOT / "clients/brain/gate/src/pypatterns.rs"
 REGENERATE = (
     "regenerate the fixture (dev repo: make parity-fixtures), then make test-gate-parity and list"
     " the cases where Python is now stricter in clients/brain/gate/tests/pending_rust.json"
@@ -73,13 +73,64 @@ def test_every_rule_case_gets_the_same_verdict(monkeypatch):
         got = None if v is None else [v.action, v.reason]
         r = int(_gate(p, gh, "mutating").needs_risk_check(_command(cmd), list(h)))
         o = int(_gate(p, gh, "off").needs_risk_check(_command(cmd), list(h)))
-        if [got, r, o] != [c["v"], c["r"], c["o"]]:
-            bad.append((c, got, r, o))
+        x = _confirmations_off(p, gh, cmd, h)
+        if [got, r, o, x] != [c["v"], c["r"], c["o"], c.get("x")]:
+            bad.append((c, got, r, o, x))
     assert not bad, f"{len(bad)} cases changed; {REGENERATE}: {bad[:5]}"
+    assert sum("x" in c for c in fixture()["cases"]) > 300, "the quit and close cases are missing"
+
+
+OFF_REASON = "risk 0.90 >= 0.5"  # the generator's confirm verdict
+
+
+def _confirmations_off(p: str, gate_held: list[str], cmd: dict, held: list[str]) -> str | None:
+    """A confirm with confirmations off: the reason when it still asks (a
+    quit or close shortcut), None when it runs."""
+    gate = g.SafetyGate(platform=p, confirmations=False)
+    gate.held = set(gate_held) | set(held)
+    v = gate.ordered_verdict(_command(cmd), g.Verdict("confirm", OFF_REASON))
+    if v.action == "allow" and v.reason == OFF_REASON + " (confirmations off)":
+        return None
+    return v.reason if v.action == "confirm" else f"{v.action}: {v.reason}"
+
+
+def test_reported_held_names_are_unchanged(monkeypatch):
+    """server/dispatch.py's `_reported_name` (the generator runs it from its
+    source) on the Mac and on Windows. The code point sweeps are compared in
+    full only on the fixture's Unicode version; elsewhere below U+0530."""
+    import unicodedata
+
+    from freefall.act import keys
+    from freefall.server.dispatch import _reported_name
+
+    def name(n: str, windows: bool) -> str:
+        monkeypatch.setattr(keys, "sys", type("S", (), {"platform": "win32" if windows else "darwin"}))
+        return _reported_name(n)
+
+    f = fixture()
+    rep = f["reported"]
+    assert len(rep["names"]) > 500
+    for n in rep["names"]:
+        want_win = n[2] if len(n) > 2 else n[1]
+        assert (name(n[0], False), name(n[0], True)) == (n[1], want_win), n
+    changed = {cp: s for cp, s in rep["chars"]}
+    same_unicode = unicodedata.unidata_version == f["unidata"]
+    if same_unicode:
+        # The Rust gate leaves the letters this Python does not lower (pyclass.rs LOWERED).
+        lowered = _members(f["classes"]["lowered"])
+        assert lowered == {cp for cp in range(0x110000) if chr(cp).lower() != chr(cp)}
+    cps = [cp for a, b in f["domain"] for cp in range(a, b + 1)]
+    for i, cp in enumerate(cps):
+        if not same_unicode and cp >= 0x530:
+            continue
+        ch = chr(cp)
+        assert name(ch, False) == changed.get(cp, ch), hex(cp)
+        pad = bool(int(rep["pad"][i // 4], 16) >> (i % 4) & 1)
+        assert (name(f"{ch}ctrl{ch}", False) == "control") == pad, hex(cp)
 
 
 def _rust_raw(name: str) -> str:
-    src = PYCLASS.read_text(encoding="utf-8")
+    src = PATTERNS.read_text(encoding="utf-8")
     m = re.search(rf'pub const {name}: &str = r(#+)"(.*?)"\1;', src, re.S)
     assert m, name
     return m.group(2)

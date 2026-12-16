@@ -223,6 +223,10 @@ pub struct AxElement {
     /// Title and text of the dialog, sheet or alert around the element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The open menu, popover, sheet or dialog the element sits in, on top
+    /// of the app ("menu", "popover", "sheet" or "dialog"); listed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
