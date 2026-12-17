@@ -11,7 +11,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::deny::{ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_deny_text};
+use crate::deny::{
+    DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_asks,
+    windows_deny_text,
+};
 
 /// The client's OS (session.create `platform`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +331,11 @@ impl Rules {
             // backslashes, which are path separators on Windows.
             if deny_text(&normalize_for_deny(text)) || (self.platform == Platform::Windows && windows_deny_text(text)) {
                 return Some(Verdict::new(Action::Deny, "dangerous shell text"));
+            }
+            // Python asks for a Defender change only after its Freefall
+            // agent deny; the Rust agent rules (#346) go before this line.
+            if self.platform == Platform::Windows && windows_asks(text) {
+                return Some(Verdict::new(Action::Confirm, DEFENDER_REASON));
             }
             // A command spelled in escape codes ($'\x73'udo) asks, whatever
             // the quoting around it.
@@ -650,6 +658,53 @@ mod tests {
             ..Command::default()
         });
         assert!(r.held.is_empty());
+    }
+
+    #[test]
+    fn changes_to_microsoft_defender_ask_on_windows_only() {
+        let typed = |text: &str| Command {
+            verb: "type".into(),
+            text: Some(text.into()),
+            ..Command::default()
+        };
+        let win = Rules::new(Platform::Windows);
+        let mac = Rules::new(Platform::Macos);
+        for text in [
+            "Set-MpPreference -MAPSReporting 0",
+            "Set-MpPreference -PUAProtection 0",
+            "Set-MpPreference -PUAProtection Disabled",
+            "Set-MpPreference -EnableControlledFolderAccess Disabled",
+            "Set-MpPreference -SubmitSamplesConsent NeverSend",
+            "Set-MpPreference -HighThreatDefaultAction Allow",
+            "Set-MpPreference -SevereThreatDefaultAction 6",
+            "Add-MpPreference -AttackSurfaceReductionOnlyExclusions C:\\x",
+            "Add-MpPreference -ControlledFolderAccessAllowedApplications C:\\x.exe",
+            "Set-MpPreference -DisableRealtimeMonitoring $false",
+            "Set-MpPreference -DefinitionUpdatesChannel Broad",
+            "Set-MpPreference -SignatureUpdateInterval 4 -Debug",
+            "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" /v DisableAntiSpyware /t REG_DWORD /d 1 /f",
+            "Set-ItemProperty -Path \"HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" -Name DisableAntiSpyware -Value 1",
+            "New-ItemProperty -Path \"HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Features\" -Name TamperProtection -Value 0",
+            "Invoke-CimMethod -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference -MethodName Set",
+            "wmic /namespace:\\\\root\\Microsoft\\Windows\\Defender path MSFT_MpPreference call Set",
+            "sc stop WinDefend",
+            "sc config WinDefend start= disabled",
+            "Stop-Service WinDefend",
+            "Set-Service -Name WinDefend -StartupType Disabled",
+            "net stop WinDefend",
+        ] {
+            let v = win.rule_check(&typed(text), &[]).unwrap();
+            assert_eq!(
+                (v.action, v.reason.as_str()),
+                (Action::Confirm, DEFENDER_REASON),
+                "{text}"
+            );
+            assert!(
+                mac.rule_check(&typed(text), &[])
+                    .is_none_or(|v| v.reason != DEFENDER_REASON),
+                "{text}"
+            );
+        }
     }
 
     /// $'...' inside $(...), `...`, ${...} and here-documents, wherever they

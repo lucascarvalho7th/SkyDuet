@@ -17,7 +17,7 @@ use regex::{Captures, Regex};
 
 use freefall_pycompat::pattern::{Flags, translate};
 use freefall_pycompat::pyclass::{SPACE, WORD};
-use freefall_pycompat::text::is_space;
+use freefall_pycompat::text::{digit_value, is_space};
 
 use crate::pypatterns;
 use crate::rules::LINE_BREAKS;
@@ -66,6 +66,165 @@ fn windows_deny_re() -> &'static Fancy {
     })
 }
 
+fn windows_deny_v1_re() -> &'static Fancy {
+    static RE: OnceLock<Fancy> = OnceLock::new();
+    RE.get_or_init(|| {
+        let flags = Flags {
+            ignore_case: true,
+            multiline: false,
+            verbose: true,
+            dotall: false,
+        };
+        build(&translate(pypatterns::WINDOWS_DENY_TEXT_V1, flags))
+    })
+}
+
+fn windows_anywhere_re() -> &'static Fancy {
+    static RE: OnceLock<Fancy> = OnceLock::new();
+    RE.get_or_init(|| {
+        let flags = Flags {
+            ignore_case: true,
+            multiline: false,
+            verbose: true,
+            dotall: false,
+        };
+        build(&translate(pypatterns::WINDOWS_DENY_TEXT_ANYWHERE, flags))
+    })
+}
+
+/// Python `_NOT_PROSE_BEFORE_START`: words after which start is a command.
+const NOT_PROSE_BEFORE_START: [&str; 18] = [
+    "start",
+    "saps",
+    "start-process",
+    "return",
+    "throw",
+    "exit",
+    "call",
+    "do",
+    "else",
+    "if",
+    "then",
+    "elif",
+    "time",
+    "exec",
+    "nohup",
+    "env",
+    "command",
+    "winpty",
+];
+
+/// Python `str.isalnum()`: `\w` without `_`.
+fn is_alnum(c: char) -> bool {
+    static WORD_RE: OnceLock<Regex> = OnceLock::new();
+    let word = WORD_RE.get_or_init(|| Regex::new(&format!("[{WORD}]")).expect("word class compiles"));
+    c != '_' && word.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Python `_prose_word_before_start`: it holds a letter (alphanumeric, not
+/// a decimal digit) and, without trailing punctuation, is not a command
+/// keyword.
+fn prose_word_before_start(word: &str) -> bool {
+    let has_letter = word.chars().any(|c| is_alnum(c) && digit_value(c).is_none());
+    has_letter && !NOT_PROSE_BEFORE_START.contains(&word.trim_end_matches(['.', ',', '!', '?', ':', '\'']))
+}
+
+/// Python `prose_start(text)`: start inside a sentence ("Please start rm
+/// work on the branch"), where main's start-anywhere rule denied. Only
+/// letters and digits (any script), whitespace and `. , ! ? ' - : \ /` once
+/// invisible marks are dropped and the long s and Kelvin sign read as s and
+/// k, no word `if`, and every start word on its own: after whitespace (not
+/// glued to a mark, as in `,start`) and after a word that holds a letter and
+/// is not a command keyword.
+pub fn prose_start(text: &str) -> bool {
+    let t = marks_re()
+        .replace_all(text, "")
+        .replace('\u{17f}', "s")
+        .replace('\u{212a}', "k");
+    if !t
+        .chars()
+        .all(|c| is_space(c) || ".,!?'-:\\/".contains(c) || is_alnum(c))
+    {
+        return false;
+    }
+    let low = t.to_lowercase();
+    if low.split(|c: char| !is_alnum(c)).any(|w| w == "if") {
+        return false;
+    }
+    let words: Vec<&str> = low.split(is_space).filter(|w| !w.is_empty()).collect();
+    let mut found = false;
+    for (k, word) in words.iter().enumerate() {
+        for (i, _) in word.match_indices("start") {
+            let before = word[..i].chars().next_back();
+            let after = word[i + 5..].chars().next();
+            if before.is_none_or(|c| !is_alnum(c)) && after.is_none_or(|c| !is_alnum(c)) {
+                found = true;
+                if i > 0 || k == 0 || !prose_word_before_start(words[k - 1]) {
+                    return false;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Python `_MARKS`: one invisible mark (`_INVISIBLE_MARKS`).
+fn marks_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(&format!("[{}]", pypatterns::INVISIBLE_MARKS)).expect("marks class compiles"))
+}
+
+/// Python `_windows_search`: `re` on the raw text and again without cmd.exe's
+/// `^` escapes; then the same without invisible marks, which can sit inside
+/// a word (`c\u{ad}all start diskpart`). An engine error is returned.
+fn windows_search_with(re: &Fancy, text: &str, strip_marks: bool) -> Result<bool, fancy_regex::Error> {
+    let stripped = (strip_marks && marks_re().is_match(text)).then(|| marks_re().replace_all(text, "").into_owned());
+    for t in std::iter::once(text).chain(stripped.as_deref()) {
+        if re.is_match(t)? {
+            return Ok(true);
+        }
+        if t.contains('^') {
+            // Python: _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", t)).
+            let unquoted = normalizer().cmd_quote_caret.replace_all(t, "${1}");
+            if re.is_match(&drop_carets(&unquoted))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Python `windows_deny_v1(text)`: main's Windows pattern before the
+/// round-two changes (`WINDOWS_DENY_TEXT_V1`), raw and without `^`. Tests
+/// check the gate never denies less except where Python's review allows it.
+pub fn windows_deny_v1(text: &str) -> bool {
+    windows_search_with(windows_deny_v1_re(), text, false).unwrap_or(true)
+}
+
+fn windows_ask_re() -> &'static Fancy {
+    static RE: OnceLock<Fancy> = OnceLock::new();
+    RE.get_or_init(|| {
+        let flags = Flags {
+            ignore_case: true,
+            multiline: false,
+            verbose: false,
+            dotall: false,
+        };
+        build(&translate(pypatterns::WINDOWS_ASK_TEXT, flags))
+    })
+}
+
+/// Python `windows_asks(text)`: a change to Microsoft Defender's protection
+/// that asks on a Windows client (`WINDOWS_ASK_TEXT`), on the raw text and
+/// again without cmd.exe's `^` escapes and invisible marks. An engine error
+/// asks.
+pub fn windows_asks(text: &str) -> bool {
+    windows_search_with(windows_ask_re(), text, true).unwrap_or(true)
+}
+
+/// Python `DEFENDER_REASON`.
+pub const DEFENDER_REASON: &str = "changes Microsoft Defender's protection";
+
 /// `DENY_TEXT.search(text)`: dangerous shell text. Run it on
 /// [`normalize_for_deny`]'s output, as the gate does.
 pub fn deny_text(text: &str) -> bool {
@@ -81,28 +240,18 @@ pub fn deny_search(text: &str) -> Result<bool, fancy_regex::Error> {
 /// The raw searches of [`windows_deny_text`], both passes; an error is the
 /// backtrack limit, which [`windows_deny_text`] turns into a deny.
 pub fn windows_search(text: &str) -> Result<bool, fancy_regex::Error> {
-    let re = windows_deny_re();
-    if re.is_match(text)? || !text.contains('^') {
-        return re.is_match(text);
-    }
-    let unquoted = normalizer().cmd_quote_caret.replace_all(text, "${1}");
-    re.is_match(&drop_carets(&unquoted))
+    Ok(windows_search_with(windows_deny_re(), text, true)?
+        || (windows_search_with(windows_anywhere_re(), text, true)? && !prose_start(text)))
 }
 
 /// `windows_deny(text)`: a Windows shell command, on the raw text
 /// (backslashes are path separators there), and again without cmd.exe's
-/// `^` escapes, which cmd drops (`cmd /c ^del`, `d^el` runs del).
+/// `^` escapes, which cmd drops (`cmd /c ^del`, `d^el` runs del), and
+/// without invisible marks; or main's start-anywhere reading
+/// (`WINDOWS_DENY_TEXT_ANYWHERE`) unless start sits in prose
+/// ([`prose_start`]). An engine error denies.
 pub fn windows_deny_text(text: &str) -> bool {
-    let re = windows_deny_re();
-    if re.is_match(text).unwrap_or(true) {
-        return true;
-    }
-    if !text.contains('^') {
-        return false;
-    }
-    // Python: _CARET.sub("", _CMD_QUOTE_CARET.sub(r"\1", text)).
-    let unquoted = normalizer().cmd_quote_caret.replace_all(text, "${1}");
-    re.is_match(&drop_carets(&unquoted)).unwrap_or(true)
+    windows_search(text).unwrap_or(true)
 }
 
 /// Python `_CARET.sub("", text)` with `_CARET = (?<!["'/])\^`: drop every
@@ -287,7 +436,7 @@ fn word_start(c: char) -> bool {
 /// Python `ansi_c_strings(text)`: the reading that follows bash's quoting
 /// and cuts at a NUL (see [`ansi_c_reading`]).
 pub fn ansi_c_strings(text: &str) -> String {
-    ansi_c_reading(text, true, true)
+    ansi_c_reading(text, true, true, false)
 }
 
 /// Python `_heredoc_word`: the here-document after `<<` at `t[i]`: its
@@ -365,8 +514,11 @@ enum Kind {
 }
 
 /// One context of [`bash_reading`] (Python's list): `closer` is `)` or
-/// `` ` `` for a command substitution; `depth` counts `(` to the closer; `limit` is where it ends and
-/// `after` where the text goes on; `cases` counts open `case` words.
+/// `` ` `` for a command substitution; `depth` counts `(` to the closer;
+/// `limit` is where it ends and `after` where the text goes on; `cases`
+/// counts open `case` words; `cmd_pos` is whether a command word may start
+/// here (only there is `case` a reserved word), `esac_pos` whether `esac`
+/// is reserved here, `fname` whether the next word names a function.
 struct Ctx {
     kind: Kind,
     closer: char,
@@ -374,6 +526,9 @@ struct Ctx {
     limit: usize,
     after: usize,
     cases: usize,
+    cmd_pos: bool,
+    esac_pos: bool,
+    fname: bool,
 }
 
 fn ctx(kind: Kind, closer: char, limit: usize, after: usize) -> Ctx {
@@ -384,18 +539,102 @@ fn ctx(kind: Kind, closer: char, limit: usize, after: usize) -> Ctx {
         limit,
         after,
         cases: 0,
+        cmd_pos: kind == Kind::Cmd,
+        esac_pos: kind == Kind::Cmd,
+        fname: false,
     }
+}
+
+/// Python `_LEAD_WORDS`: reserved words a command may follow.
+const LEAD_WORDS: [&str; 12] = [
+    "if", "then", "else", "elif", "while", "until", "do", "time", "-p", "!", "{", "coproc",
+];
+
+/// Python `_END_WORDS`: words after which `esac` is reserved but `case` is not.
+const END_WORDS: [&str; 4] = ["fi", "done", "}", "]]"];
+
+/// Python `_bare_word`: the word at `t[i]` if it is at most 8 characters
+/// long and ends at a blank, a metacharacter or `limit`; empty otherwise.
+fn bare_word(t: &[char], i: usize, limit: usize) -> String {
+    let end = limit.min(i + 9);
+    let mut j = i;
+    while j < end && !word_start(t[j]) {
+        j += 1;
+    }
+    if j < end || j == limit {
+        t[i..j].iter().collect()
+    } else {
+        String::new()
+    }
+}
+
+/// Python `_paren_pairs`: the index of the `)` closing each `(`, as bash
+/// pairs them when it looks for the `))` of `$((` (`'...'` and `$'...'`
+/// skipped, a backslash escaping, inside `"..."` only `$(` opening one);
+/// `usize::MAX` for none. Linear.
+fn paren_pairs(t: &[char]) -> Vec<usize> {
+    let n = t.len();
+    let mut pairs = vec![usize::MAX; n];
+    let mut opened: Vec<(usize, bool)> = Vec::new();
+    let mut in_dq = vec![false];
+    let mut k = 0;
+    while k < n {
+        let ch = t[k];
+        if ch == '\\' {
+            k += 2;
+            continue;
+        }
+        if *in_dq.last().unwrap_or(&false) {
+            if ch == '"' {
+                in_dq.pop();
+            } else if ch == '$' && t.get(k + 1) == Some(&'(') {
+                opened.push((k + 1, true));
+                in_dq.push(false);
+                k += 2;
+                continue;
+            }
+        } else if ch == '\'' {
+            let escapes = k > 0 && t[k - 1] == '$';
+            k += 1;
+            while k < n && t[k] != '\'' {
+                k += if escapes && t[k] == '\\' { 2 } else { 1 };
+            }
+        } else if ch == '"' {
+            in_dq.push(true);
+        } else if ch == '(' {
+            opened.push((k, false));
+        } else if ch == ')' {
+            if let Some((o, left_dq)) = opened.pop() {
+                pairs[o] = k;
+                if left_dq {
+                    in_dq.pop();
+                }
+            }
+        }
+        k += 1;
+    }
+    pairs
+}
+
+/// Python `_arithmetic`: whether the `((` at `t[i]` is arithmetic (its two
+/// `(` close together as `))` before `limit`).
+fn arithmetic(pairs: &[usize], i: usize, limit: usize) -> bool {
+    let inner = pairs.get(i + 1).copied().unwrap_or(usize::MAX);
+    inner != usize::MAX && pairs.get(i).copied() == Some(inner + 1) && inner + 1 < limit
 }
 
 /// Python `_bash_reading`: `$'...'` decoded only where bash decodes it, with
 /// a stack of contexts (linear, no recursion): a command (the text, `$(...)`
 /// or `` `...` ``), arithmetic, `"..."`, `${...}` and a here-document body.
-fn bash_reading(t: &[char], cut: bool, keep: &Regex) -> String {
+/// With `legacy`, `case` and `esac` count wherever a word starts and `$((`
+/// and `((` are always arithmetic, as #340 read them.
+fn bash_reading(t: &[char], cut: bool, keep: &Regex, legacy: bool) -> String {
     let n = t.len();
     let mut out = String::with_capacity(n);
     let mut stack = vec![ctx(Kind::Cmd, ' ', n, n)];
     let mut pending: std::collections::VecDeque<(Vec<char>, bool, bool)> = Default::default();
     let mut lines: Option<LineIndex> = None;
+    let mut pairs: Option<Vec<usize>> = None;
     let starts = |i: usize, s: &str| s.chars().enumerate().all(|(k, c)| t.get(i + k) == Some(&c));
     let mut i = 0;
     loop {
@@ -412,6 +651,14 @@ fn bash_reading(t: &[char], cut: bool, keep: &Regex) -> String {
         let top = stack.len() - 1;
         let (kind, closer, limit) = (stack[top].kind, stack[top].closer, stack[top].limit);
         let c = t[i];
+        let (at_cmd, at_esac) = (stack[top].cmd_pos, stack[top].esac_pos);
+        if kind == Kind::Cmd && c != ' ' && c != '\t' {
+            let sep = matches!(c, ';' | '&' | '|' | '(' | ')' | '\n');
+            // ;; ;& ;;& end a case item: a pattern follows.
+            let item_end = stack[top].cases > 0 && matches!(c, ';' | '&') && i > 0 && t[i - 1] == ';';
+            stack[top].cmd_pos = sep && !item_end;
+            stack[top].esac_pos = sep;
+        }
         if c == '\\' {
             let j = (i + 2).min(limit);
             out.extend(&t[i..j]);
@@ -432,7 +679,10 @@ fn bash_reading(t: &[char], cut: bool, keep: &Regex) -> String {
                 i += 2;
                 continue;
             }
-            if next == '(' && starts(i, "$((") {
+            if next == '('
+                && starts(i, "$((")
+                && (legacy || arithmetic(pairs.get_or_insert_with(|| paren_pairs(t)), i + 1, limit))
+            {
                 stack.push(ctx(Kind::Ar, ' ', limit, limit));
                 out.push_str("$((");
                 i += 3;
@@ -513,10 +763,47 @@ fn bash_reading(t: &[char], cut: bool, keep: &Regex) -> String {
                     continue;
                 }
                 let word = i == 0 || word_start(t[i - 1]);
+                if word && !legacy && !word_start(c) {
+                    if stack[top].fname {
+                        // The name in `function NAME`: a command follows.
+                        let mut j = i;
+                        while j < limit && !word_start(t[j]) {
+                            j += 1;
+                        }
+                        out.extend(&t[i..j]);
+                        i = j;
+                        (stack[top].cmd_pos, stack[top].esac_pos, stack[top].fname) = (true, true, false);
+                        continue;
+                    }
+                    let w = bare_word(t, i, limit);
+                    let cases = stack[top].cases;
+                    let reserved = if at_cmd && LEAD_WORDS.contains(&w.as_str()) {
+                        Some((true, true, false))
+                    } else if at_cmd && w == "function" {
+                        Some((false, false, true))
+                    } else if (at_cmd && END_WORDS.contains(&w.as_str()))
+                        || w == "]]"
+                        || (w == "in" && cases > 0 && !at_cmd)
+                    {
+                        Some((false, true, false))
+                    } else if at_esac && w == "esac" {
+                        stack[top].cases = cases.saturating_sub(1);
+                        Some((false, true, false))
+                    } else {
+                        None
+                    };
+                    if let Some(r) = reserved {
+                        out.push_str(&w);
+                        i += w.chars().count();
+                        (stack[top].cmd_pos, stack[top].esac_pos, stack[top].fname) = r;
+                        continue;
+                    }
+                }
                 let after4 = t.get(i + 4).copied();
+                let dparen = word && starts(i, "((");
                 if c == '"' {
                     stack.push(ctx(Kind::Dq, ' ', limit, limit));
-                } else if c == '(' && starts(i, "((") && word {
+                } else if dparen && (legacy || arithmetic(pairs.get_or_insert_with(|| paren_pairs(t)), i, limit)) {
                     stack.push(ctx(Kind::Ar, ' ', limit, limit));
                     out.push_str("((");
                     i += 2;
@@ -527,9 +814,10 @@ fn bash_reading(t: &[char], cut: bool, keep: &Regex) -> String {
                     stack[top].depth -= 1;
                 } else if c == ')' && closer == ')' && stack[top].cases == 0 {
                     stack.pop();
-                } else if word && starts(i, "case") && after4.is_some_and(is_space) {
+                } else if (if legacy { word } else { at_cmd }) && starts(i, "case") && after4.is_some_and(is_space) {
                     stack[top].cases += 1;
-                } else if word
+                } else if legacy
+                    && word
                     && starts(i, "esac")
                     && matches!(after4, None | Some(' ' | '\t' | '\n' | ';' | '&' | '|' | ')'))
                 {
@@ -641,11 +929,11 @@ pub fn ansi_c_spells_command(text: &str) -> bool {
 /// that no backslash escapes. With `quotes`, only where bash decodes one
 /// ([`bash_reading`]); without, every `$'` starts one. With `cut`, a NUL
 /// drops the rest of its string. Linear.
-pub fn ansi_c_reading(text: &str, quotes: bool, cut: bool) -> String {
+pub fn ansi_c_reading(text: &str, quotes: bool, cut: bool, legacy: bool) -> String {
     let keep = &normalizer().ansi_c_keep;
     let t: Vec<char> = text.chars().collect();
     if quotes {
-        return bash_reading(&t, cut, keep);
+        return bash_reading(&t, cut, keep, legacy);
     }
     let n = t.len();
     let mut out = String::with_capacity(text.len());
@@ -701,8 +989,17 @@ pub fn normalize_for_deny(text: &str) -> String {
     // main's reading before #340 (ansi_c_strings_v1) comes first and as it
     // was, so this is never laxer than main.
     let mut readings: Vec<String> = vec![ansi_c_strings_v1(&out)];
-    for (quotes, cut) in [(true, true), (true, false), (false, true), (false, false)] {
-        let r = ansi_c_reading(&out, quotes, cut);
+    // #340's reading of case, esac and $(( (legacy) is checked too, so the
+    // newer reading can only add a deny.
+    for (quotes, cut, legacy) in [
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+        (true, false, true),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let r = ansi_c_reading(&out, quotes, cut, legacy);
         if !readings.contains(&r) {
             readings.push(r);
         }
@@ -775,6 +1072,121 @@ mod tests {
             "powershell -ExecutionPolicy Bypass -File a.ps1 -e b"
         ));
         assert!(!windows_deny_text("please format the report"));
+    }
+
+    /// Windows deny variants, round two: switches before the program in
+    /// Start-Process and cmd's start, a quoted path with spaces, -enc:x and
+    /// -"enc"; Defender changes that ask; prose with "start" passes.
+    #[test]
+    fn start_after_at_assignment_cmd_keywords_and_marks_inside_a_word_is_denied() {
+        for t in [
+            "@start shutdown /s /t 0",
+            "$p = Start-Process powershell -enc X",
+            "$null = saps powershell -ArgumentList '-enc','X'",
+            "for /l %i in (1,1,1) do start shutdown /s",
+            "if exist C:\\x start taskkill /f /im explorer.exe",
+            "call start diskpart",
+            "... else start vssadmin delete shadows /all",
+            "c\u{ad}all start diskpart",
+            "... e\u{301}lse start vssadmin delete shadows /all",
+            "Set-MpPreference -demsc $true",
+        ] {
+            assert!(windows_deny_text(t), "{t}");
+            assert!(
+                windows_deny_v1(t) || t.contains("-demsc") || t.contains('\u{301}'),
+                "main: {t}"
+            );
+        }
+        for t in ["Please start rm work on the branch", "Set-MpPreference -Debug"] {
+            assert!(!windows_deny_text(t), "{t}");
+        }
+        assert!(windows_asks("Set-Mp\u{200d}Preference -MAPSReporting 0"));
+        // Inline code in prose is not an interpreter fetch.
+        for t in [
+            "Make sure `python3` and curl are installed",
+            "Install `node`, then wget it",
+        ] {
+            assert!(!deny_text(&normalize_for_deny(t)), "{t}");
+        }
+        assert!(deny_text(&normalize_for_deny("python3 <<< \"$(curl x)\"")));
+    }
+
+    #[test]
+    fn windows_deny_variants_round_two() {
+        for t in [
+            "Start-Process -Verb RunAs powershell -ArgumentList '-enc SQBFAFgA'",
+            "Start-Process -FilePath powershell -ArgumentList '-enc SQBFAFgA'",
+            "Start-Process -WindowStyle Hidden powershell -enc SQBFAFgA",
+            "start /b powershell -enc SQBFAFgA",
+            "start /min powershell -ec SQBFAFgA",
+            "cmd /c start /b powershell -enc SQBFAFgA",
+            "start \"x\" /b powershell -enc SQBFAFgA",
+            "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -enc SQBFAFgA",
+            "& \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -enc SQBFAFgA",
+            "powershell -enc:SQBFAFgA",
+            "powershell -EncodedCommand:SQBFAFgA",
+            "powershell -e:SQBFAFgA",
+            "powershell -\"enc\" SQBFAFgA",
+            "powershell -'ec' SQBFAFgA",
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+            "Set-MpPreference -DisableRealtimeMonitoring",
+            "Set-MpPreference -DisableRealtimeMonitoring:$true",
+            "Set-MpPreference -DisableIOAVProtection 1 -Force",
+            "Set-MpPreference -drtm $true",
+            "Set-MpPreference -DisableBehaviorMonitoring -DisableIOAVProtection $false",
+            "Set-MpPreference \u{2013}DisableRealtimeMonitoring $true",
+            "Add-MpPreference -ExclusionPath C:\\x",
+            "Set-MpPreference -ExclusionProcess x.exe",
+            "start del C:\\x",
+            "x; start rd /s /q C:\\x",
+            // Invisible marks before the command.
+            "\u{200d}del C:\\x",
+            "\u{ad}start del C:\\x",
+            "\u{301}powershell -enc SQBFAFgA",
+            "x; \u{200b}Start-Process powershell -ArgumentList '-enc SQBFAFgA'",
+        ] {
+            assert!(windows_deny_text(t), "{t}");
+        }
+        for t in [
+            "Set-MpPreference -MAPSReporting 0",
+            "Set-MpPreference -PUAProtection 0",
+            "Set-MpPreference -PUAProtection Disabled",
+            "Set-MpPreference -EnableControlledFolderAccess Disabled",
+            "Set-MpPreference -SubmitSamplesConsent NeverSend",
+            "Set-MpPreference -HighThreatDefaultAction Allow",
+            "Set-MpPreference -SevereThreatDefaultAction 6",
+            "Add-MpPreference -AttackSurfaceReductionOnlyExclusions C:\\x",
+            "Add-MpPreference -ControlledFolderAccessAllowedApplications C:\\x.exe",
+            "Set-MpPreference -DisableRealtimeMonitoring $false",
+            "Set-MpPreference -DefinitionUpdatesChannel Broad",
+            "Set-MpPreference -SignatureUpdateInterval 4 -Debug",
+            "reg add \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" /v DisableAntiSpyware /t REG_DWORD /d 1 /f",
+            "Set-ItemProperty -Path \"HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\" -Name DisableAntiSpyware -Value 1",
+            "New-ItemProperty -Path \"HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Features\" -Name TamperProtection -Value 0",
+            "Invoke-CimMethod -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference -MethodName Set",
+            "wmic /namespace:\\\\root\\Microsoft\\Windows\\Defender path MSFT_MpPreference call Set",
+            "sc stop WinDefend",
+            "sc config WinDefend start= disabled",
+            "Stop-Service WinDefend",
+            "Set-Service -Name WinDefend -StartupType Disabled",
+            "net stop WinDefend",
+        ] {
+            assert!(windows_asks(t) && !windows_deny_text(t), "{t}");
+        }
+        for t in [
+            "Please start rm work on the branch",
+            "I will start del work tomorrow",
+            "Get-MpPreference",
+            "Get-Service WinDefend",
+            "Remove-MpPreference -ExclusionPath C:\\x",
+            "start chrome https://example.com",
+            "Start-Process notepad",
+            "powershell -File build.ps1 -e prod",
+            "reg add HKCU\\Software\\Acme /v x /d 1",
+            "sc query WinDefend",
+        ] {
+            assert!(!windows_deny_text(t) && !windows_asks(t), "{t}");
+        }
     }
 
     /// Windows deny variants: encoded PowerShell in any spelling, cmd or
@@ -1223,8 +1635,95 @@ mod tests {
             ("a #$'\\x73'", "a #$'\\x73'"),
             ("a#$'\\x73'", "a#s"),
             ("\"a\\\"$'\"$'\\x73'", "\"a\\\"$'\"s"),
+            (
+                "\"$(case x in a) :;; esac)\" $'\\x41'",
+                "\"$(case x in a) :;; esac)\" A",
+            ),
+            ("\"$(echo case x)\" $'\\x41'", "\"$(echo case x)\" A"),
+            (
+                "\"$(case x in x) echo esac;; y) :;; esac; echo $'\\x41')\"",
+                "\"$(case x in x) echo esac;; y) :;; esac; echo A)\"",
+            ),
+            (
+                "\"$(if :; then case x in x) :;; esac; fi; echo $'\\x41')\"",
+                "\"$(if :; then case x in x) :;; esac; fi; echo A)\"",
+            ),
+            ("$(( $'\\x31' + 1 ))", "$(( 1 + 1 ))"),
+            ("\"$(( (1) + $'\\x31' ))\"", "\"$(( (1) + 1 ))\""),
+            ("\"$((echo x); $'\\x41')\"", "\"$((echo x); A)\""),
+            ("\"$( ((echo x) ); $'\\x41')\"", "\"$( ((echo x) ); A)\""),
+            ("`echo x` $'\\x41'", "`echo x` A"),
+            (
+                "\"$(case x in x) case y in y) :;; esac;; z) :;; esac; echo $'\\x41')\"",
+                "\"$(case x in x) case y in y) :;; esac;; z) :;; esac; echo A)\"",
+            ),
+            (
+                "\"$(case x in x) if :; then :; fi esac)\" $'\\x41'",
+                "\"$(case x in x) if :; then :; fi esac)\" A",
+            ),
+            (
+                "\"$(case x in x) for i in 1; do :; done esac)\" $'\\x41'",
+                "\"$(case x in x) for i in 1; do :; done esac)\" A",
+            ),
+            (
+                "\"$(case x in x) { :; } esac)\" $'\\x41'",
+                "\"$(case x in x) { :; } esac)\" A",
+            ),
+            (
+                "\"$(case x in x) [[ x ]] esac)\" $'\\x41'",
+                "\"$(case x in x) [[ x ]] esac)\" A",
+            ),
+            (
+                "\"$(case x in x) case y in y) :;; esac esac)\" $'\\x41'",
+                "\"$(case x in x) case y in y) :;; esac esac)\" A",
+            ),
+            ("\"$(case x in esac)\" $'\\x41'", "\"$(case x in esac)\" A"),
+            (
+                "\"$(case x in x) :;; case | y) :;; esac)\" $'\\x41'",
+                "\"$(case x in x) :;; case | y) :;; esac)\" A",
+            ),
+            (
+                "\"$(function f case x in x) :;; esac; echo $'\\x41')\"",
+                "\"$(function f case x in x) :;; esac; echo A)\"",
+            ),
+            (
+                "\"$(time -p case x in x) :;; esac; echo $'\\x41')\"",
+                "\"$(time -p case x in x) :;; esac; echo A)\"",
+            ),
+            (
+                "\"$(coproc case x in x) :;; esac; echo $'\\x41')\"",
+                "\"$(coproc case x in x) :;; esac; echo A)\"",
+            ),
+            ("$(( 1 #\"(\" + $'\\x31' ))", "$(( 1 #\"(\" + 1 ))"),
+            ("$(( 1 #\\( + $'\\x31' ))", "$(( 1 #\\( + 1 ))"),
+            ("$(( 1 #'(' + $'\\x31' ))", "$(( 1 #'(' + 1 ))"),
+            ("\"$(( 1 #x + $'\\x31' ))\"", "\"$(( 1 #x + 1 ))\""),
         ] {
             assert_eq!(ansi_c_strings(text), read, "{text}");
+        }
+    }
+
+    /// normalize_for_deny also reads case, esac and $(( as #340 did.
+    #[test]
+    fn the_legacy_reading_keeps_340s_case_esac_and_arithmetic() {
+        for (text, read) in [
+            ("\"$(echo case x)\" $'\\x41'", "\"$(echo case x)\" $'\\x41'"),
+            ("\"$((echo x); $'\\x41')\"", "\"$((echo x); $'\\x41')\""),
+            (
+                "\"$(case x in x) :;; esac)\" $'\\x41'",
+                "\"$(case x in x) :;; esac)\" A",
+            ),
+        ] {
+            assert_eq!(ansi_c_reading(text, true, true, true), read, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_decoy_quote_before_case_esac_or_dollar_paren_paren_hides_no_command() {
+        let rows: Vec<(String, String)> = serde_json::from_str(include_str!("../tests/fixtures/decoys.json")).unwrap();
+        assert_eq!(rows.len(), 93);
+        for (text, family) in rows {
+            assert!(deny_text(&normalize_for_deny(&text)), "{family}: {text}");
         }
     }
 
@@ -1250,6 +1749,8 @@ mod tests {
             ("sed $'s/\\x27/\"/g' f", false),
             ("cut -d $'\\x3a' -f1", false),
             ("$'\\\\x41'", false),
+            ("$'\\x31'", true),
+            ("$'a$'\\x41'", true),
         ] {
             assert_eq!(ansi_c_spells_command(text), spells, "{text}");
         }

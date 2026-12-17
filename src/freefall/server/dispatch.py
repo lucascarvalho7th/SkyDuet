@@ -2,6 +2,7 @@
 
 import base64
 import math
+import os
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -231,10 +232,22 @@ class MissingKey(ValueError):
     The message leads with "No key for <provider>." so it survives the Mac
     overlay's 40 characters."""
 
-    def __init__(self, vendor: str, env: str):
+    def __init__(self, vendor: str, env: str, platform: str | None = None):
+        """`platform`: the client's, from session.create (the Mac app sends none)."""
         self.vendor, self.env = vendor, env
         name = VENDOR_NAMES.get(vendor, vendor)
-        super().__init__(f"No key for {name}. Add it in Settings > Models, or set {env}.")
+        if os.environ.get("FREEFALL_APP_KEYS") is not None:
+            # Freefall.app started this brain (cli.APP_KEYS_ENV) and strips
+            # inherited keys from it: a variable would never reach it.
+            super().__init__(f"No key for {name}. Paste it in Settings > Models.")
+        elif platform == "windows":
+            # The Windows client has no settings screen. The brain keeps the
+            # user's environment, and setx keeps the key for every later start.
+            super().__init__(f"No key for {name}. Run setx {env} <your key> in a terminal, then start Freefall again.")
+        elif platform == "linux":
+            super().__init__(f"No key for {name}. Run export {env}=<your key>, then start Freefall from that terminal.")
+        else:
+            super().__init__(f"No key for {name}. Add it in Settings > Models, or export {env}=<your key>.")
 
 
 SCRIPTED_VENDORS = {"fake"}
@@ -594,10 +607,18 @@ class SessionBrain(Brain):
         return True
 
     async def report(self, timing):
+        cmd_id = timing.extra.get("cmd_id")
+        if cmd_id is None:
+            # Refused in the brain before it got a command id (a system
+            # shortcut in Background mode, guide mode, a drawing past its
+            # limit): the client never ran it, so there is nothing to time.
+            # Outside dry-run such a line still gets an app-response watcher,
+            # and report_updates used to crash the task here (public #1226).
+            return
         c = timing.clocks()
         await self.executor.s.emit(
             "clock.report",
-            cmd_id=timing.extra["cmd_id"],
+            cmd_id=cmd_id,
             obs=c["observation"],
             net=c["transport"],
             inf=c["inference"],
@@ -631,14 +652,28 @@ class SessionBrain(Brain):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
-        table = self.elements.for_frame(frame.width, frame.height) if self.elements else None
+        # The table read for this frame, as a planner turn waits for it
+        # (BrainLoop._turn): the client sends it just after the frame.
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]
         if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
             raise ValueError("invalid command batch")
         self.task = "Direct commands"
+        # Keys an earlier act holds down turn these lines into chords, as in a turn.
+        self._planned_held = set(self.gate.held)
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
+                    if self.elements:
+                        # The gate names what a pixel click lands on from this
+                        # table (`_plan`, then the name and dialog floors). A
+                        # direct command has no task words for the offline
+                        # decider to score, so without it a click on Send ran
+                        # as an ordinary click (public #1573). Each line reads
+                        # the table for the newest frame: an earlier line of
+                        # the batch may have opened a dialog.
+                        newest = self.ring.newest() or frame
+                        self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
                     t = self.clock.now()
                     await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
                     last = self.timings[-1].extra
