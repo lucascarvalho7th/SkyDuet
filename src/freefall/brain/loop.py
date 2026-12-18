@@ -10,6 +10,7 @@ newest frame, held modifiers and confirmed commands.
 from __future__ import annotations
 
 import asyncio
+import os  # Ajuste local (_quiet_screen lê FREEFALL_SETTLE_MS)
 import re
 import sys
 import time
@@ -1829,6 +1830,8 @@ class Brain:
                     continue  # the lines left in the queue are skipped as interrupted
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
+                    # Ajuste local: a última ação do turno e quando ela saiu (_quiet_screen).
+                    self._launch_cmd, self._launch_t = cmd, self.clock.now()
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
@@ -2149,6 +2152,36 @@ class Brain:
             return False
         return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
 
+    async def _quiet_screen(self) -> None:
+        """Ajuste local (FREEFALL_SETTLE_MS, vazio/0 desliga): depois de um
+        Enter, de um duplo clique ou de um `open`, o próximo turno só começa
+        quando a tela ficou parada por esse tempo (no máximo 2,5 s). Sem isso o
+        planejador era chamado ~0,3 s depois do Enter, via a tela ainda sem o
+        aplicativo e gastava um turno inteiro (~2 s) só para escrever `wait`."""
+        cmd, self._launch_cmd = getattr(self, "_launch_cmd", None), None
+        try:
+            quiet = float(os.environ.get("FREEFALL_SETTLE_MS", "") or 0) / 1000
+        except ValueError:
+            quiet = 0.0
+        if quiet <= 0 or cmd is None or self.cfg.dry_run:
+            return
+        launches = cmd.verb in ("double", "open") or (
+            cmd.verb == "press" and {"return", "enter"} & set(cmd.args.get("keys", []))
+        )
+        if not launches:
+            return
+        start = self.clock.now()
+        while not self.killswitch.stopped and not self.interrupted.is_set():
+            now = self.clock.now()
+            last = max(getattr(self.ring, "last_changed_t", None) or 0.0, self._launch_t)
+            if now - last >= quiet or now - start >= 2.5:
+                break
+            await asyncio.sleep(0.05)
+        waited = self.clock.now() - start
+        if waited >= 0.05:
+            self.print(f"settle: esperou {waited * 1000:.0f} ms a tela parar depois de {cmd.raw}")
+            self._log("settle", ms=round(waited * 1000), after=cmd.raw)
+
     async def _settle(self) -> bool:
         """Wait (bounded) until the screen shows a reaction to our last action.
         True when a click or a Return since the last settle changed nothing on
@@ -2390,6 +2423,7 @@ class Brain:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
                 break
+            await self._quiet_screen()  # Ajuste local
             turn += 1
             early = None
             if (

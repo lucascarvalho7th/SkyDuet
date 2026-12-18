@@ -72,7 +72,9 @@ MODELS = {
     "parakeet:v3": LocalModel(
         "parakeet-tdt-0.6b-v3-int8",
         "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        # Ajuste local: a revisão original 36f28a2... sumiu do Hugging Face (histórico reescrito).
+        # 676e7dfc tem os mesmos arquivos: os hashes SHA-256 abaixo continuam conferidos.
+        "676e7dfc730a954fba4463b3c03611ab513fa273",
         {
             "config.json": ("config.json", 131, "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd"),
             "vocab.txt": ("vocab.txt", 93939, "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
@@ -362,7 +364,13 @@ class Model:
         if len(wave) < RATE // 10:
             return ""
         # The loaded model is shared. Override its default only for this utterance.
-        options = {"language": language_hint} if language_hint in MODELS[self.spec].languages else self.options
+        # Ajuste local (FREEFALL_STT_FORCE_LANGUAGE=1): o Whisper aceita qualquer idioma,
+        # então o stt_language da configuração (ex.: "pt") também é fixado nele, em vez
+        # de ele adivinhar. Sem a variável vale o comportamento original.
+        m = MODELS[self.spec]
+        force = os.environ.get("FREEFALL_STT_FORCE_LANGUAGE") == "1"
+        fixed = language_hint in m.languages or (force and bool(language_hint) and m.kind == "whisper")
+        options = {"language": language_hint} if fixed else self.options
         return str(self.asr.recognize(wave, sample_rate=RATE, **options)).strip()
 
 

@@ -626,6 +626,42 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     return out
 
 
+# Ajuste local: comandos escritos pelo modelo em formato de chamada de ferramenta.
+SALVAGE_VERBS = {"wait", "inspect"}
+_INVOKE_TAG = re.compile(r"""<invoke\s+name\s*=\s*["']?([A-Za-z_]+)["']?\s*>\s*$""")
+_ANY_TAG = re.compile(r"</?[A-Za-z_][^<>]*>")
+_PARAM_TAG = re.compile(r"""<parameter(?:\s+name\s*=\s*["']?([\w-]+)["']?)?[^>]*>(.*?)</parameter>\s*$""", re.S)
+_INLINE_INVOKE = re.compile(r"<invoke\s*>(.*)</invoke>\s*$", re.S | re.I)
+# Posição de cada parâmetro na linha de comando, pelo NOME que o modelo deu.
+_PARAM_ORDER = {
+    "x": 0, "x1": 0, "from_x": 0, "y": 1, "y1": 1, "from_y": 1,
+    "x2": 2, "to_x": 2, "w": 2, "width": 2, "dx": 2,
+    "y2": 3, "to_y": 3, "h": 3, "height": 3, "dy": 3,
+}  # fmt: skip
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _rebuild_call(verb: str, params: list[tuple[str, str]]) -> str | None:
+    """A linha de comando de uma chamada `<invoke name=verb>` com parâmetros, ou
+    None quando não dá para ter certeza do que o modelo quis (então é ignorada,
+    como no projeto original). Nunca adivinha a ordem de coordenadas."""
+    canonical = VERB_ALIASES.get(verb, verb)
+    if canonical in STRING_VERBS:
+        # Um texto só, do jeito que veio (sem tirar espaços das pontas).
+        return f"{verb} {quote(params[0][1])}" if len(params) == 1 else None
+    values = [v.strip() for _, v in params]
+    if canonical in POINTER:
+        names = [n for n, _ in params]
+        if not all(_NUMBER.fullmatch(v) for v in values) or len(values) < 2:
+            return None
+        if any(names):
+            slots = [_PARAM_ORDER.get(n) for n in names]
+            if None in slots or sorted(slots) != list(range(len(slots))):
+                return None  # nome desconhecido, repetido ou faltando (x sem y)
+            values = [v for _, v in sorted(zip(slots, values))]
+    return f"{verb} {' '.join(values)}"
+
+
 @dataclass
 class LineParser:
     """Feed streamed text; get complete, validated commands back immediately.
@@ -642,6 +678,13 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    # Ajuste local: verbo de um `<invoke name="wait">` à espera do argumento.
+    pending_verb: str | None = None
+    # Ajuste local: chamada completa em formato de ferramenta, com parâmetros:
+    # <invoke name="click"> <parameter name="x">339</parameter> ... </invoke>
+    call_verb: str | None = None
+    call_params: list[str] = field(default_factory=list)
+    last_rebuilt: str | None = None
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -665,6 +708,56 @@ class LineParser:
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
+        # Ajuste local: alguns modelos escrevem o comando como chamada de
+        # ferramenta: `<invoke name="wait">`, `</invoke>` e o argumento solto
+        # numa linha (" 1500"). As tags sempre foram ignoradas como prosa; aqui
+        # o argumento solto é juntado ao verbo, só para verbos que não agem na
+        # tela (SALVAGE_VERBS). Se o modelo escrever o comando inteiro em
+        # seguida, vale o comando dele e nada é juntado.
+        invoke = _INVOKE_TAG.match(stripped)
+        if invoke:
+            verb = invoke.group(1).lower()
+            self.pending_verb = verb if verb in SALVAGE_VERBS else None
+            self.call_verb, self.call_params = (verb if VERB_ALIASES.get(verb, verb) in VERBS else None), []
+            self.prose.append(stripped)
+            return []
+        if self.call_verb and stripped:
+            # Com os parâmetros escritos (x, y, texto), a chamada é um comando
+            # completo do modelo: vira a linha `click 339 13`. Sem parâmetros
+            # (`<invoke name="click">` e `</invoke>` vazios) continua ignorada:
+            # nesse caso o modelo costuma escrever o comando de verdade em seguida.
+            param = _PARAM_TAG.match(stripped)
+            if param:
+                self.call_params.append(((param.group(1) or "").lower(), param.group(2)))
+                self.prose.append(stripped)
+                return []
+            verb, params, self.call_verb, self.call_params = self.call_verb, self.call_params, None, []
+            if stripped.lower().startswith("</invoke") and params:
+                self.pending_verb = None
+                line = _rebuild_call(verb, params)
+                if line is None:  # nomes trocados, faltando ou sobrando: não adivinha, ignora
+                    self.prose.append(stripped)
+                    return []
+                self.last_rebuilt = None  # duas chamadas iguais seguidas são duas ações
+                rebuilt = self._line(line)
+                if rebuilt and isinstance(rebuilt[0], Command):
+                    self.last_rebuilt = rebuilt[0].raw
+                return rebuilt
+        if stripped.startswith("<") and not self.pending_verb:
+            # `<invoke>click 108 1168</invoke>` numa linha só: o comando é o texto
+            # entre as tags. Só esse formato: qualquer outra linha que comece com
+            # "<" (<thinking>, <p>, chamada com parâmetros numa linha) é prosa.
+            inline = _INLINE_INVOKE.match(stripped)
+            if inline and "<" not in inline.group(1):
+                return self._line(inline.group(1).strip())
+        if self.pending_verb and stripped:
+            bare = _ANY_TAG.sub(" ", stripped).strip()
+            if not bare:  # só tags: </invoke>, </function_calls>
+                self.prose.append(stripped)
+                return []
+            verb, self.pending_verb = self.pending_verb, None
+            if re.fullmatch(r"[\d\s,.-]+", bare):
+                return self._line(f"{verb} {bare}")
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence
             rest = stripped.lstrip("`").strip()
@@ -682,7 +775,15 @@ class LineParser:
         if p is None:
             if stripped:
                 self.prose.append(stripped)
+                self.last_rebuilt = None  # Ajuste local: a repetição só conta na linha seguinte
             return []
+        if isinstance(p, Command) and p.raw == self.last_rebuilt:
+            # Ajuste local: o mesmo comando, escrito de novo em linha simples logo depois da
+            # chamada com parâmetros: uma vez só.
+            self.last_rebuilt = None
+            self.prose.append(stripped)
+            return []
+        self.last_rebuilt = None
         self.count += 1
         return [p]
 

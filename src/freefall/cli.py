@@ -955,6 +955,14 @@ async def _run_async(args, cfg: Config) -> int:
         call_soon(executor.release_all)
 
     ring = FrameRing(cfg.ring_size)
+    # Ajuste local: FREEFALL_ELEMENTS=1 (só Windows) liga a tabela de elementos da
+    # janela da frente, lida pelo ajudante em Rust freefall-uia (act/uia_win.py).
+    # O modelo passa a poder escrever `press #N`, `type #N "texto"` e `focus #N`.
+    # Sem o ajudante, ou se ele não responder a tempo, tudo segue por coordenadas.
+    from .act.uia_win import setup as _uia_setup
+
+    uia_helper, uia_store = _uia_setup(ring=ring, display=display, log=None if args.quiet else out)
+    executor.elements = uia_helper
     capturer = Capturer(
         backend,
         display,
@@ -978,7 +986,12 @@ async def _run_async(args, cfg: Config) -> int:
         threshold=cfg.risk_threshold,
         timeout_s=cfg.risk_timeout_s,
         mode=cfg.risk_check,
-        confirm=terminal_confirm,
+        # Ajuste local: FREEFALL_VOICE_CONFIRM=1 com --voice pergunta pelo microfone.
+        confirm=(
+            (lambda cmd, verdict: _voice_confirm(cmd, verdict, out))
+            if os.environ.get("FREEFALL_VOICE_CONFIRM") == "1" and (args.voice or args.voice_file)
+            else terminal_confirm
+        ),
         live=live,
         confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
         fast_path=cfg.risk_fast_path,
@@ -1000,6 +1013,7 @@ async def _run_async(args, cfg: Config) -> int:
         printer=out,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
+        elements=uia_store,  # Ajuste local: tabela de elementos do freefall-uia (None = só coordenadas)
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
@@ -1013,15 +1027,35 @@ async def _run_async(args, cfg: Config) -> int:
             language=cfg.stt_language,
             dry_run=not live,
             show_events=not args.quiet,
+            # Ajuste local: FREEFALL_TRUST_DONE=1 aceita o "terminei" do planejador
+            # sem a segunda opinião do decisor. O decisor, olhando uma imagem
+            # reduzida dos dois monitores, discordava e fazia o modelo repetir a
+            # ação (ex.: abrir o Orca duas vezes) e gastar 4 a 8 s a mais.
+            verify_done=os.environ.get("FREEFALL_TRUST_DONE") != "1",
+            # Ajuste local: FREEFALL_REPLAN_CHECK=off desliga a conferência "a tela
+            # mudou sozinha?" durante o planejamento. Com os dois monitores na
+            # imagem, qualquer coisa que se mexe (página carregando, o próprio
+            # terminal) cancelava o turno em andamento e custava 3 a 4 s.
+            replan_check=False if os.environ.get("FREEFALL_REPLAN_CHECK", "").lower() == "off" else None,
         ),
     )
 
     monitor = None
+    acting_now = {"on": not (args.voice or args.voice_file)}  # Ajuste local: só conta entrada do usuário com tarefa rodando
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
-        on_user_input = watch_user_input(brain, executor, loop)
+        raw_user_input = watch_user_input(brain, executor, loop)
+
+        def on_user_input(*a, **k):
+            # Ajuste local: enquanto o microfone só espera o pedido, mexer no
+            # mouse não é "tomar o controle" de nada. Antes, cada movimento
+            # virava um evento no registro e o primeiro turno começava com
+            # "The user interrupted" (e esperava 1,5 s de mouse parado).
+            if acting_now["on"]:
+                raw_user_input(*a, **k)
+
         monitor = UserInputMonitor(
             killswitch,
             on_user_input=on_user_input if live else None,
@@ -1046,12 +1080,16 @@ async def _run_async(args, cfg: Config) -> int:
 
     task_text = args.text
     voice_task = None
+    result = None
+    drop_log = False  # Ajuste local: fala ignorada não deixa um registro vazio em runs/
+    instant_cmd = None  # Ajuste local: comando instantâneo em português (instant_pt.py), sem modelo
     try:
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
 
             try:
-                task_text = await _voice_start(args, cfg, decider, brain, out)
+                listen = _voice_next if _persistent_voice(args) else _voice_start  # Ajuste local
+                task_text = await listen(args, cfg, decider, brain, out)
             except TranscriptionFailed as exc:
                 out(
                     f"speech-to-text failed: {exc}; check the speech-to-text service, its key and the network. Nothing to do"
@@ -1070,15 +1108,94 @@ async def _run_async(args, cfg: Config) -> int:
                 out("no utterance addressed to the agent; nothing to do")
                 return 1
             voice_task = brain._voice_task  # type: ignore[attr-defined]
+            # Ajuste local: uma frase curta de encerramento termina o modo contínuo
+            # (freefall-continuo.ps1 para quando o código de saída é 10).
+            found = False
+            if _wake_word():
+                found, rest = _split_wake(task_text)
+                if not found and not _wake_armed():
+                    out(f"voice: {task_text!r} -> ignorado (não começa com '{_wake_word().title()}')")
+                    drop_log = True
+                    return 11
+                was_awake = _wake_armed()
+                _WAKE["armed_at"] = time.monotonic()  # o nome, ou um pedido acordado, renova o prazo
+                if found and not rest:
+                    _beep(988, 120)
+                    out(f"voice: {_wake_word().title()} -> estou ouvindo, pode falar os pedidos")
+                    drop_log = True
+                    return 11
+                if found and not was_awake:
+                    out(f"voice: {_wake_word().title()} acordado; os próximos pedidos não precisam do nome")
+                task_text = rest if found else task_text
+                _beep(660, 100)
+                if _is_sleep_phrase(task_text):
+                    _WAKE["armed_at"] = _ASLEEP
+                    out(f"voice: {task_text!r} -> dormindo; diga '{_wake_word().title()}' para acordar")
+                    drop_log = True
+                    return 11
+            # Ajuste local: comandos instantâneos em português (FREEFALL_INSTANT_PT=1).
+            # Reconhecido ANTES do filtro de frase incompleta: "volta", "cola" e
+            # "nova aba" têm uma ou duas palavras e seriam descartados por ele.
+            # Só reconhece (função pura + leitura da janela da frente); nada é enviado aqui.
+            if os.environ.get("FREEFALL_INSTANT_PT") == "1":
+                from . import instant_pt
+
+                if instant_pt.enabled():
+                    instant_cmd = instant_pt.detect(task_text)
+            # Quem disse o nome nesta fala fez um pedido: o filtro vale só para falas sem o nome.
+            if _persistent_voice(args) and instant_cmd is None and not found and _is_fragment(task_text):
+                out(f"voice: {task_text!r} -> frase incompleta, ignorada")
+                drop_log = True
+                return 11
+            if _is_cancel_phrase(task_text):
+                out(f"voice: {task_text!r} -> nenhuma tarefa em andamento para parar")
+                drop_log = True
+                return 11
+            # Com palavra de ativação, "tchau"/"sair"/"desligar" só encerram junto do
+            # nome ("tchau Jarvis"); sem o nome, só "encerrar".
+            if _is_stop_phrase(task_text, named=found if _wake_word() else None):
+                out(f"voice: {task_text!r} -> encerrando o {os.environ.get('FREEFALL_ASSISTANT_NAME', 'Freefall')}")
+                return 10
         if not task_text:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
         # The database outlives this process. A new request owns its notes,
         # even if a previous command left an unfinished task active.
+        if os.environ.get("FREEFALL_CONTINUOUS") == "1":
+            # Ajuste local: no modo contínuo cada pedido falado é uma tarefa nova.
+            # As que sobraram de pedidos antigos (interrompidos, sem "done")
+            # ficavam "queued" para sempre e entravam em todo prompt.
+            closed = _close_stale_tasks(tasks)
+            if closed:
+                out(f"tasks: {closed} tarefa(s) antiga(s) fechada(s)")
         request = tasks.add(task_text, activate=True)
         brain.note_task_id = request.id
+        if os.environ.get("FREEFALL_CONTINUOUS") == "1":
+            # Ajuste local: os pedidos dos últimos 3 min vão junto como contexto
+            # ("User said"), para "ela", "essa aba" e "mas deixa..." fazerem sentido.
+            now = time.monotonic()
+            _RECENT[:] = [(t, x) for t, x in _RECENT if now - t < 180][-3:]
+            brain.transcript[:] = [x for _, x in _RECENT] + [task_text]
+            _RECENT.append((now, task_text))
         out(f"task: {task_text}")
-        result = await brain.run(task_text)
+        acting_now["on"] = True
+        _CONFIRM["multiline_ok"] = False
+        brain.interrupted.clear()
+        if instant_cmd is not None:
+            # Ajuste local: executa pelo mesmo portão de segurança e executor do
+            # brain, sem chamar o modelo. None = não deu para planejar e nada foi
+            # enviado; só nesse caso o pedido segue para o modelo.
+            from . import instant_pt
+
+            result = await instant_pt.try_instant(brain, instant_cmd, task_text, out)
+        if result is None:
+            # Ajuste local: um pedido ao modelo no meio faz "de novo" / "mais" não repetirem a rolagem.
+            if os.environ.get("FREEFALL_INSTANT_PT") == "1":
+                from . import instant_pt
+
+                instant_pt.forget_scroll()
+            result = await brain.run(task_text)
+        _announce(result, task_text)  # Ajuste local: fala a pergunta ou o aviso
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
@@ -1093,7 +1210,29 @@ async def _run_async(args, cfg: Config) -> int:
             monitor.stop()
         if voice_task:
             voice_task.cancel()
-        await aclose_all()
+        _CONFIRM["future"] = None
+        if _persistent_voice(args):
+            # Ajuste local: o microfone e as conexões com a API continuam abertos
+            # para o próximo pedido (_continuous fecha tudo no fim). O que for
+            # falado a partir daqui vai para a fila.
+            _voice_unbind()
+        else:
+            await aclose_all()
+            # Ajuste local: run avulso: fecha o ajudante de elementos. No modo contínuo
+            # ele fica aberto para o próximo pedido (_continuous fecha no fim).
+            from .act.uia_win import close_shared as _uia_close
+
+            _uia_close()
+        if result is None:
+            # Ajuste local: as saídas antecipadas ("Jarvis" sozinho, "dormir",
+            # "encerrar", falha de voz) pulavam o fechamento lá embaixo.
+            tasks.close()
+            tele.close()
+            if drop_log and tele.path is not None:
+                try:
+                    Path(tele.path).unlink()
+                except OSError:
+                    pass
 
     if result.status == "unverified":
         out(
@@ -1121,12 +1260,806 @@ async def _run_async(args, cfg: Config) -> int:
     tele.close()
     tasks.close()
     ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
+    if _persistent_voice(args):
+        ok.add("stopped")  # Ajuste local: parado pela pessoa ("para", Esc duas vezes) não é falha
     return 0 if result.status in ok else 1
 
 
-async def _voice_start(args, cfg: Config, decider, brain, out):
+# Ajuste local (modo conversa): depois de dizer "Jarvis", ele fica "acordado" e
+# aceita pedidos sem o nome até FREEFALL_WAKE_AWAKE_S segundos (padrão 180) sem
+# nenhum pedido; cada pedido renova o prazo. Acordado, o decisor ainda confere se
+# a fala era para ele (conversa com outra pessoa não vira comando).
+_ASLEEP = float("-inf")  # time.monotonic() conta desde o boot: 0.0 valeria como "acordado" nos 3 primeiros minutos
+_WAKE = {"armed_at": _ASLEEP}
+
+
+def _wake_armed() -> bool:
+    try:
+        window = float(os.environ.get("FREEFALL_WAKE_AWAKE_S", "180"))
+    except ValueError:
+        window = 180.0
+    return time.monotonic() - _WAKE["armed_at"] < window
+
+
+def _wake_word() -> str:
+    """Ajuste local: FREEFALL_WAKE_WORD (ex.: "jarvis"); vazio desliga a ativação por nome."""
+    return os.environ.get("FREEFALL_WAKE_WORD", "").strip().lower()
+
+
+def _plain_words(text: str) -> list[str]:
+    import unicodedata
+
+    plain = unicodedata.normalize("NFKD", text.lower())
+    plain = "".join(c for c in plain if not unicodedata.combining(c))
+    return "".join(c if c.isalnum() else " " for c in plain).split()
+
+
+def _is_wake(word: str) -> bool:
+    """A palavra (já sem acentos, minúscula) é o nome? Tolera "javis", "jarves"."""
+    import difflib
+
+    wake = _wake_word()
+    return bool(wake) and difflib.SequenceMatcher(None, word, wake).ratio() >= 0.8
+
+
+def _split_wake(text: str) -> tuple[bool, str]:
+    """(achou a palavra de ativação nas 3 primeiras palavras, o pedido depois dela).
+    Tolera pequenas diferenças de transcrição ("Jarves", "Javis")."""
+    import re
+
+    wake = _wake_word()
+    if not wake:
+        return True, text
+    words = _plain_words(text)
+    for i, w in enumerate(words[:3]):
+        if _is_wake(w):
+            # Corta o texto original logo depois da palavra de ativação.
+            spans = list(re.finditer(r"\w+", text))
+            rest = text[spans[i].end():] if i < len(spans) else ""
+            return True, rest.lstrip(" ,.!?;:-").strip()
+    return False, text
+
+
+_SLEEP_WORDS = {"dormir", "dorme", "descansa", "descansar"}
+
+
+def _wake_gate(text: str) -> int:
+    """0: ignora (dormindo, sem o nome); 1: acordado, o decisor confere se a fala
+    era para ele; 2: disse o nome, ou "dormir"/"encerrar" acordado (vale direto)."""
+    if _heard_own_voice():
+        return 0  # o microfone captou a fala do próprio assistente (inclusive a pergunta "Confirma?")
+    if _CONFIRM["future"] is not None and _confirm_answer(text) is not None and _answer_in_time():
+        return 2  # resposta a um "confirma?" em aberto: vale sem o nome e sem o decisor
+    if _VOICE.get("collecting"):
+        return 2  # resto de uma frase que já começou com o nome (dita com pausa)
+    if _split_wake(text)[0]:
+        return 2
+    if not _wake_armed():
+        return 0
+    if _is_stop_phrase(text) or _is_sleep_phrase(text) or _is_cancel_phrase(text):
+        return 2
+    return 1
+
+
+def _is_sleep_phrase(text: str) -> bool:
+    """"dormir", "pode dormir", "descansa agora": só o verbo, sem complemento
+    ("dorme bem" dito a outra pessoa não põe o assistente para dormir)."""
+    words = [w for w in _plain_words(text) if w not in _STOP_FILLERS and not _is_wake(w)]
+    return len(words) == 1 and words[0] in _SLEEP_WORDS
+
+
+# Ajuste local (confirmação por voz): quando a trava de segurança pede
+# confirmação (apagar, enviar, fechar janela), o assistente apita e espera
+# "confirma" ou "cancela" pelo microfone, em vez de uma tecla no terminal.
+_CONFIRM: dict = {"future": None, "multiline_ok": False, "asked_at": 0.0}
+# O que ele pergunta em voz alta, pelo motivo da trava (começo do texto em inglês).
+_CONFIRM_QUESTIONS = (
+    ("multiline text", "Vou digitar um texto com várias linhas. Confirma?"),
+    ("deletes", "Isso apaga. Confirma?"),
+    ("sends", "Isso envia. Confirma?"),
+    ("quits or closes", "Vou fechar a janela. Confirma?"),
+    ("closes", "Vou fechar a janela. Confirma?"),
+    ("opens Run or locks", "Atalho do sistema. Confirma?"),
+    # Piso de nome (FREEFALL_ELEMENT_NAME_CHECK=1): o motivo vem como 'target is button "Excluir"'
+    # para press #N, clique por coordenadas e Enter/Espaço no botão com foco.
+    ("target is", "Esse botão faz uma ação que pode não ter volta. Confirma?"),
+)
+_YES_WORDS = {"confirma", "confirmo", "confirmar", "confirmado", "sim", "pode", "autorizo", "autorizado"}
+_NO_WORDS = {"cancela", "cancelar", "cancele", "cancelado", "nao", "negativo", "para", "pare", "parar"}
+_YES_FILLERS = {"por", "favor", "ja", "entao", "ok", "isso", "e", "claro", "ser"}
+
+
+def _confirm_answer(text: str) -> bool | None:
+    """True: confirmou; False: cancelou; None: a fala não é uma resposta.
+    Só frases curtas contam. Um "não" em qualquer lugar cancela. Para confirmar,
+    a frase inteira tem de ser um sim ("confirma", "sim, pode", "pode confirmar
+    por favor"): "pode abrir o Excel" ou a própria pergunta ("Isso apaga.
+    Confirma?") não confirmam nada."""
+    plain = [w for w in _plain_words(text) if not _is_wake(w)]
+    if not plain or len(plain) > 4:
+        return None
+    if any(w in _NO_WORDS for w in plain):
+        return False
+    if any(w in _YES_WORDS for w in plain) and all(w in _YES_WORDS or w in _YES_FILLERS for w in plain):
+        return True
+    return None
+
+
+def _answer_in_time() -> bool:
+    """A fala captada começou DEPOIS de a pergunta ser feita e de ele terminar de
+    falá-la? Uma frase que a pessoa já vinha dizendo ("pode abrir o Excel") ou
+    dita por cima da pergunta não é resposta: precisa repetir."""
+    pipe = _VOICE["pipe"]
+    if pipe is None:
+        return True
+    if _TTS["end"] == float("inf"):
+        return False  # ele ainda está falando a pergunta
+    return pipe.utt_start >= max(_CONFIRM.get("asked_at", 0.0), _TTS["end"])
+
+
+def _voice_answer(text: str) -> bool:
+    """Chamado com cada fala final. True quando ela respondeu a uma confirmação
+    em aberto (e então não vira parte da tarefa)."""
+    fut = _CONFIRM["future"]
+    if fut is None or fut.done():
+        return False
+    if _heard_own_voice() or not _answer_in_time():
+        return False
+    answer = _confirm_answer(text)
+    if answer is None:
+        return False
+    fut.set_result(answer)
+    return True
+
+
+async def _voice_confirm(cmd, verdict, out=print) -> bool:
+    """Substitui o terminal_confirm no modo de voz: pergunta, apita e espera a
+    resposta falada. Sem resposta em FREEFALL_VOICE_CONFIRM_S (padrão 20 s): não."""
+    from .safety.gate import describe_command
+
+    try:
+        wait_s = float(os.environ.get("FREEFALL_VOICE_CONFIRM_S", "20"))
+    except ValueError:
+        wait_s = 20.0
+    reason = str(verdict.reason)
+    multiline = reason.startswith("multiline text")
+    app = None
+    if multiline:
+        # Vale de novo só na MESMA janela em que foi confirmado: num chat, cada
+        # quebra de linha é um Enter que envia a mensagem.
+        try:
+            from .instant_pt import foreground_window
+
+            app = foreground_window()[0]
+        except Exception:
+            app = None
+        if app and _CONFIRM.get("multiline_ok") == app:
+            out(f"várias linhas: já confirmado nesta janela ({app})")
+            return True
+    question = next((q for key, q in _CONFIRM_QUESTIONS if reason.startswith(key)), "Confirma essa ação?")
+    fut = asyncio.get_running_loop().create_future()
+    _CONFIRM["future"], _CONFIRM["asked_at"] = fut, time.monotonic()
+    out(f"CONFIRMA? {describe_command(cmd)[:160]} ({reason}). Diga 'confirma' ou 'cancela'.")
+    _beep(1320, 250)
+    _speak(question)
+    try:
+        async with asyncio.timeout(wait_s):
+            ok = bool(await fut)
+    except Exception:
+        ok = False
+    finally:
+        _CONFIRM["future"] = None
+    if ok and multiline:
+        _CONFIRM["multiline_ok"] = app or False
+    out("confirmado por voz" if ok else "não confirmado: a ação não foi feita")
+    _beep(660 if ok else 330, 120)
+    return ok
+
+
+# Ajuste local (voz de resposta): as perguntas do assistente ("Qual perfil devo
+# usar?") só apareciam escritas no terminal. Com FREEFALL_SPEAK=ask ele as fala
+# com a voz do Windows; com "all" fala também o resumo de cada tarefa concluída.
+# A voz roda num PowerShell auxiliar que fica aberto (System.Speech), então não
+# há espera para carregar a cada fala.
+_TTS: dict = {"proc": None, "start": 0.0, "end": 0.0, "pending": 0}
+_TTS_SCRIPT = r"""
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -eq 'pt-BR' } | Select-Object -First 1
+if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }
+$s.Rate = 2
+while ($null -ne ($l = [Console]::In.ReadLine())) {
+  try { $s.Speak([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l))) } catch {}
+  [Console]::Out.WriteLine('ok')
+}
+"""
+
+
+def _speak_mode() -> str:
+    mode = os.environ.get("FREEFALL_SPEAK", "").strip().lower()
+    return mode if mode in ("ask", "all") and sys.platform == "win32" else ""
+
+
+_TTS_LOCK = __import__("threading").Lock()
+
+
+def _tts_begin() -> None:
+    """Mais uma frase a falar: abre a janela "ele está falando"."""
+    with _TTS_LOCK:
+        if _TTS["pending"] == 0:
+            _TTS["start"] = time.monotonic()
+        _TTS["pending"] += 1
+        _TTS["end"] = float("inf")
+        _TTS["busy_since"] = time.monotonic()
+
+
+def _tts_done(count: int = 1, everything: bool = False) -> None:
+    """Uma frase terminou (ou falhou): fecha a janela quando não sobra nenhuma."""
+    with _TTS_LOCK:
+        _TTS["pending"] = 0 if everything else max(0, _TTS["pending"] - count)
+        if _TTS["pending"] == 0:
+            _TTS["end"] = time.monotonic()
+
+
+def _tts_proc():
+    """O PowerShell auxiliar da voz, iniciado na primeira vez."""
+    import subprocess
+    import threading
+
+    proc = _TTS["proc"]
+    if proc is not None and proc.poll() is None:
+        return proc
+    proc = subprocess.Popen(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", _TTS_SCRIPT],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    _TTS["proc"] = proc
+    owed = proc._jarvis_owed = [0]  # frases enviadas a ESTE processo e ainda não faladas
+
+    def finished() -> None:
+        # Uma linha "ok" por fala terminada.
+        for _ in proc.stdout:
+            owed[0] = max(0, owed[0] - 1)
+            _tts_done()
+        # O processo acabou: o que ele ainda devia não será falado.
+        left, owed[0] = owed[0], 0
+        if left:
+            _tts_done(left)
+
+    threading.Thread(target=finished, daemon=True).start()
+    return proc
+
+
+# Ajuste local (voz neural): FREEFALL_VOICE=edge:pt-BR-AntonioNeural usa as vozes
+# neurais da Microsoft pelo pacote edge-tts (grátis, sem chave; o TEXTO falado vai
+# para os servidores da Microsoft). Vazio, ou se a internet falhar, vale a voz do
+# próprio Windows (_speak_sapi). As frases curtas e repetidas ("Jarvis pronto.",
+# "Confirma?") ficam guardadas em ~/.freefall/tts-cache e tocam sem esperar a rede.
+_EDGE: dict = {"queue": None, "thread": None, "stop": False}
+_EDGE_RATE = "+8%"
+
+
+def _edge_voice() -> str:
+    spec = os.environ.get("FREEFALL_VOICE", "").strip()
+    return spec.split(":", 1)[1].strip() if spec.lower().startswith("edge:") else ""
+
+
+def _edge_cache_path(text: str, voice: str) -> Path:
+    import hashlib
+
+    key = hashlib.sha1(f"{voice}|{_EDGE_RATE}|{text}".encode("utf-8")).hexdigest()[:20]
+    return Path.home() / ".freefall" / "tts-cache" / f"{key}.mp3"
+
+
+def _edge_synth(text: str, voice: str) -> bytes:
+    """O áudio da frase (PCM 16 bits, 24 kHz, mono): do cache, ou pedido agora ao
+    serviço. Frases curtas ficam guardadas em MP3 para a próxima vez."""
+    import edge_tts
+    import miniaudio
+
+    cached = _edge_cache_path(text, voice)
+    if cached.is_file() and cached.stat().st_size > 0:
+        mp3 = cached.read_bytes()
+    else:
+
+        async def fetch() -> bytes:
+            buf = bytearray()
+            async with asyncio.timeout(15):
+                async for chunk in edge_tts.Communicate(text, voice, rate=_EDGE_RATE).stream():
+                    if chunk["type"] == "audio":
+                        buf += chunk["data"]
+            return bytes(buf)
+
+        mp3 = asyncio.run(fetch())
+        if not mp3:
+            raise RuntimeError("empty audio")
+        if len(text) <= 80:
+            try:  # o cache é um extra: se não der para gravar, a frase toca do mesmo jeito
+                import threading
+
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                part = cached.with_suffix(f".{os.getpid()}.{threading.get_ident()}.part")
+                part.write_bytes(mp3)
+                part.replace(cached)
+            except OSError:
+                pass
+    decoded = miniaudio.decode(mp3, output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1, sample_rate=_EDGE_HZ)
+    return decoded.samples.tobytes()
+
+
+_EDGE_HZ = 24000
+
+
+def _play_pcm(pcm: bytes) -> None:
+    """Toca até o fim, ou até _EDGE["stop"] (a pessoa falou por cima, ou o assistente fechou)."""
+    import numpy as np
+    import sounddevice as sd
+
+    sd.play(np.frombuffer(pcm, dtype=np.int16), _EDGE_HZ)
+    try:
+        # A duração é conhecida: esperar por ela (mais a latência da placa de som) é
+        # mais preciso do que perguntar ao dispositivo se ainda está tocando.
+        deadline = time.monotonic() + len(pcm) / 2 / _EDGE_HZ + 0.12
+        while time.monotonic() < deadline and not _EDGE["stop"]:
+            time.sleep(0.03)
+    finally:
+        sd.stop()
+
+
+def _sentences(text: str) -> list[str]:
+    """Frase por frase: a primeira começa a tocar enquanto as outras ainda são pedidas."""
+    import re
+
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
+    merged: list[str] = []
+    for part in parts:
+        if merged and len(merged[-1]) < 25:
+            merged[-1] = f"{merged[-1]} {part}"  # pedaços muito curtos soam picados
+        else:
+            merged.append(part)
+    return merged or [text]
+
+
+def _edge_say(text: str, voice: str, pool) -> None:
+    jobs = [pool.submit(_edge_synth, part, voice) for part in _sentences(text)]
+    for job in jobs:
+        pcm = job.result()  # uma falha aqui cai na voz do Windows (em _edge_worker)
+        if _EDGE["stop"]:
+            return
+        _play_pcm(pcm)
+
+
+def _edge_worker() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    voice = _edge_voice()
+    q = _EDGE["queue"]
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="jarvis-tts") as pool:
+        while True:
+            text = q.get()
+            if text is None:
+                return
+            try:
+                _edge_say(text, voice, pool)
+            except Exception:
+                _speak_sapi(text, counted=True)  # sem internet: a voz do Windows fala esta frase
+                continue
+            _tts_done()
+
+
+def _edge_start() -> None:
+    import queue
+    import threading
+
+    if _EDGE["thread"] is None or not _EDGE["thread"].is_alive():
+        _EDGE["queue"], _EDGE["stop"] = queue.Queue(), False
+        _EDGE["thread"] = threading.Thread(target=_edge_worker, name="jarvis-voice", daemon=True)
+        _EDGE["thread"].start()
+
+
+def _speak_prepare() -> None:
+    """Na abertura: liga a voz e já deixa guardadas as frases fixas (sem tocar)."""
+    if not _speak_mode():
+        return
+    voice = _edge_voice()
+    if not voice:
+        _tts_proc()
+        return
+    _edge_start()
+    name = os.environ.get("FREEFALL_ASSISTANT_NAME", "Freefall")
+    fixed = [f"{name} pronto.", "Parei.", "Não consegui concluir o pedido.", "Pronto.", "Confirma essa ação?"]
+    for phrase in fixed + [q for _, q in _CONFIRM_QUESTIONS]:
+        try:
+            _edge_synth(phrase, voice)
+        except Exception:
+            return  # sem internet agora: a voz do Windows cobre
+
+
+def _speak(text: str) -> None:
+    """Fala o texto sem esperar terminar. Nunca derruba a tarefa: sem voz, só não fala."""
+    text = " ".join(str(text or "").split())[:300]
+    if not text or not _speak_mode():
+        return
+    if not _edge_voice():
+        _speak_sapi(text)
+        return
+    try:
+        _edge_start()
+        _tts_begin()  # falando até a fila esvaziar
+        _EDGE["stop"] = False
+        _EDGE["queue"].put(text)
+    except Exception:
+        _tts_done(everything=True)
+
+
+def _speak_sapi(text: str, counted: bool = False) -> None:
+    """A voz do próprio Windows (System.Speech). `counted`: a frase já foi contada em _TTS."""
+    import base64
+
+    try:
+        proc = _tts_proc()
+        if not counted:
+            _tts_begin()  # falando até o "ok" chegar
+        owed = getattr(proc, "_jarvis_owed", None)
+        if owed is not None:
+            owed[0] += 1
+        proc.stdin.write(base64.b64encode(text.encode("utf-8")).decode("ascii") + "\n")
+        proc.stdin.flush()
+    except Exception:
+        _tts_done(everything=True)
+
+
+def _tts_stop() -> None:
+    if _EDGE["thread"] is not None and _EDGE["queue"] is not None:
+        _EDGE["queue"].put(None)  # termina de falar o que já está na fila e sai
+        _EDGE["thread"] = None
+    proc, _TTS["proc"] = _TTS["proc"], None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.stdin.close()  # termina de falar o que já recebeu e sai
+        except Exception:
+            pass
+
+
+def _heard_own_voice() -> bool:
+    """A fala que o microfone acabou de captar começou enquanto o assistente
+    falava? Então é o alto-falante, não a pessoa. Uma fala que a pessoa começou
+    antes de o assistente abrir a boca continua valendo."""
+    pipe = _VOICE["pipe"]
+    if pipe is None or not _TTS["end"]:
+        return False
+    if _TTS["end"] == float("inf") and time.monotonic() - _TTS.get("busy_since", 0.0) > 45:
+        # Rede de segurança: nenhuma fala dura isso (o texto é cortado em 300
+        # letras). Um "terminei" que nunca chegou não pode calar o microfone para sempre.
+        _tts_done(everything=True)
+    return _TTS["start"] - 0.2 <= pipe.utt_start <= _TTS["end"] + 0.15
+
+
+def _announce(result, task_text: str) -> None:
+    """Depois de cada tarefa: fala a pergunta que o modelo fez, ou avisa que não deu."""
+    if result.status == "asked" and _RECENT:
+        # A resposta da pessoa chega como um pedido novo: ele precisa saber o que perguntou.
+        _RECENT[-1] = (time.monotonic(), f'{task_text} (you asked the user: "{result.summary}")')
+    mode = _speak_mode()
+    if not mode:
+        return
+    if result.status == "asked":
+        _speak(result.summary)
+    elif result.status == "done":
+        summary = result.summary or ""
+        if mode == "all":
+            _speak("Pronto." if not summary or summary.startswith("verified complete") else summary)
+        else:
+            _beep(880, 80)
+    elif result.status == "stopped":
+        _speak("Parei.")
+    else:
+        _speak("Não consegui concluir o pedido.")
+
+
+def _close_stale_tasks(tasks) -> int:
+    """Marca como feitas as tarefas que ficaram abertas de pedidos anteriores."""
+    stale = [t for status in ("active", "queued") for t in tasks.list(status)]
+    for t in stale:
+        tasks.done(t.id)
+    return len(stale)
+
+
+def _beep(freq: int = 880, ms: int = 150) -> None:
+    if sys.platform == "win32":
+        import threading
+        import winsound
+
+        threading.Thread(target=winsound.Beep, args=(freq, ms), daemon=True).start()
+
+
+# "ja": o reconhecedor de voz às vezes escreve "Já" no lugar de "Jarvis" ("Já encerrar.").
+_STOP_FILLERS = {"freefall", "free", "fall", "jarvis", "pode", "por", "favor", "agora", "ok", "tudo", "ja"}
+# Sem o nome na mesma frase, só "encerrar" fecha o assistente.
+_STOP_ALWAYS = {"encerrar", "encerra", "encerre", "encerrando"}
+# Com o nome ("Jarvis, para", "tchau Jarvis"), ou sem palavra de ativação configurada.
+_STOP_NAMED = _STOP_ALWAYS | {"sair", "sai", "tchau", "desligar", "desliga", "desligue", "fim"}
+# "para", "cancela", "Jarvis, para o que está fazendo": interrompem só a tarefa
+# em andamento; o assistente continua aberto, ouvindo.
+_CANCEL_WORDS = {"para", "pare", "parar", "cancela", "cancele", "cancelar", "interrompe", "interrompa", "chega"}
+_CANCEL_TAIL = {"o", "que", "esta", "estava", "fazendo", "isso", "tudo", "ai", "a", "tarefa", "de", "fazer", "com"}
+
+
+def _is_cancel_phrase(text: str) -> bool:
+    words = [w for w in _plain_words(text) if w not in _STOP_FILLERS and not _is_wake(w)]
+    return bool(words) and len(words) <= 6 and words[0] in _CANCEL_WORDS and all(
+        w in _CANCEL_TAIL or w in _CANCEL_WORDS for w in words[1:]
+    )
+
+
+def _is_stop_phrase(text: str, named: bool | None = None) -> bool:
+    """Ajuste local: "encerrar", "pode encerrar", "Jarvis, para", "tchau Jarvis".
+    Vale só quando, tirando o nome e palavras de cortesia, sobra UMA palavra
+    (ou a mesma repetida): "para amanhã", "é para hoje", "chega mais" e
+    "encerre o processo no sistema" não fecham o assistente. `named`: o nome foi
+    dito nesta fala (None: procura no texto)."""
+    words = _plain_words(text)
+    if _wake_word():
+        kept = [w for w in words if not _is_wake(w)]
+        if named is None:
+            named = len(kept) != len(words)
+        words = kept
+    else:
+        named = True  # sem palavra de ativação o decisor já conferiu que a fala era para o assistente
+    words = [w for w in words if w not in _STOP_FILLERS]
+    if not words or len(set(words)) != 1 or len(words) > 2:
+        return False
+    return words[0] in (_STOP_NAMED if named else _STOP_ALWAYS)
+
+
+# Ajuste local (microfone sempre aberto + fila): no modo contínuo o microfone, o
+# detector de fala e o modelo de voz ficam ligados do começo ao fim, em vez de
+# serem desmontados e remontados a cada pedido. O que for falado enquanto uma
+# tarefa roda entra em _QUEUE e é executado em seguida, na ordem.
+_VOICE: dict = {"worker": None, "pipe": None, "first": None, "on_intent": None, "on_final": None, "partial_pending": None}
+_QUEUE: list[str] = []
+_RECENT: list[tuple[float, str]] = []  # (quando, pedido): contexto para os pedidos seguintes
+
+
+def _pause_for(text: str) -> float:
+    """Silêncio que encerra um pedido: 1 s depois de uma frase com ponto final,
+    2 s quando ela parou no meio ("abre o PowerShell que já"). O detector de fala
+    fecha cada trecho com 0,5 s de pausa; sem isto, cada trecho virava um pedido."""
+    try:
+        base = float(os.environ.get("FREEFALL_JOIN_PAUSE_S", "1.0"))
+    except ValueError:
+        base = 1.0
+    return base if text.rstrip().endswith((".", "?", "!")) else 2 * base
+
+
+def _silence_s() -> float | None:
+    """Há quanto tempo a pessoa está calada (None: falando agora)."""
+    pipe = _VOICE["pipe"]
+    if pipe is None:
+        return 60.0
+    if pipe.speaking or getattr(pipe, "finalizing", False):
+        return None  # falando, ou a fala acabou de terminar e ainda está sendo transcrita
+    return time.monotonic() - pipe.utt_end + 0.5  # o detector só fecha depois de 0,5 s de silêncio
+
+
+def _queue_add(text: str) -> None:
+    """Põe a fala na fila; se ela veio logo depois da anterior (mesma frase,
+    dita com pausa), junta as duas num pedido só."""
+    pipe = _VOICE["pipe"]
+    last = _VOICE.get("queued_end")
+    if _QUEUE and pipe is not None and last is not None and pipe.utt_start - last + 0.5 < _pause_for(_QUEUE[-1]):
+        _QUEUE[-1] = f"{_QUEUE[-1]} {text}"
+    else:
+        _QUEUE.append(text)
+    _VOICE["queued_end"] = pipe.utt_end if pipe is not None else None
+
+
+def _take_pending(final: str) -> str | None:
+    """Um pedido pode começar pela prévia da fala (antes de a pessoa terminar a
+    frase); a frase completa chega depois e NÃO é um pedido novo, mesmo que o
+    pedido já tenha terminado. Devolve a prévia quando `final` é a continuação
+    dela (mesmo começo, até 15 s depois) e a esquece; senão None."""
+    import difflib
+
+    pend, _VOICE["partial_pending"] = _VOICE["partial_pending"], None
+    if pend is None:
+        return None
+    text, at = pend
+    a, b = _plain_words(text), _plain_words(final)
+    n = min(len(a), len(b), 4)
+    same = n > 0 and difflib.SequenceMatcher(None, " ".join(a[:n]), " ".join(b[:n])).ratio() >= 0.6
+    # 75 s: mais que a espera máxima de _voice_next (60 s), para a frase completa
+    # de um pedido longo ainda ser reconhecida como dele e não rodar de novo.
+    if same and time.monotonic() - at < 75.0:
+        return text
+    if time.monotonic() - at < 75.0:
+        _VOICE["partial_pending"] = pend  # outra fala; a continuação ainda pode chegar
+    return None
+
+
+async def _ready_notice(cfg: Config, out) -> None:
+    """Ajuste local: avisa (voz ou bipe) quando o modelo de voz terminou de
+    carregar. O microfone já grava antes disso, mas o que for dito só é
+    transcrito depois da carga (uns 10 s), o que parecia "não está me ouvindo"."""
+    from .audio import local_speech
+
+    name = os.environ.get("FREEFALL_ASSISTANT_NAME", "Freefall")
+    try:
+        if local_speech.is_local(cfg.stt):
+            t0 = time.perf_counter()
+            # Meio segundo de silêncio: carrega o modelo e já faz a primeira
+            # transcrição, que é mais lenta que as seguintes.
+            await asyncio.to_thread(local_speech._run, cfg.stt, bytes(16000), 16000, cfg.stt_language)
+            out(f"voice: modelo de voz carregado em {time.perf_counter() - t0:.1f} s")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        out(f"voice: o modelo de voz não carregou ({type(exc).__name__}: {str(exc)[:120]})")
+        return
+    out(f"{name} pronto: pode falar")
+    if _speak_mode():
+        _speak(f"{name} pronto.")
+    else:
+        _beep(880, 150)
+
+
+def _persistent_voice(args) -> bool:
+    return os.environ.get("FREEFALL_CONTINUOUS") == "1" and bool(args.voice) and not args.voice_file
+
+
+class _FirstProxy:
+    """O "primeiro pedido" do pedido em andamento, para o microfone persistente.
+    Entre um pedido e outro não há nenhum: conta como já entregue."""
+
+    def _f(self):
+        return _VOICE["first"]
+
+    def done(self) -> bool:
+        return self._f() is None or self._f().done()
+
+    def cancelled(self) -> bool:
+        return self._f() is not None and self._f().cancelled()
+
+    def cancel(self) -> None:
+        if not self.done():
+            self._f().cancel()
+
+    def set_exception(self, exc) -> None:
+        if not self.done():
+            self._f().set_exception(exc)
+
+    def set_result(self, value) -> None:
+        if not self.done():
+            self._f().set_result(value)
+
+
+def _tramp_intent(text: str) -> None:
+    cb = _VOICE["on_intent"]
+    if cb:
+        cb(text)
+
+
+def _tramp_final(text: str) -> None:
+    cb = _VOICE["on_final"]
+    if cb:
+        cb(text)
+    elif _take_pending(text) is not None:
+        pass  # fim da frase de um pedido que já rodou a partir da prévia
+    elif not _voice_answer(text):
+        _queue_add(text)  # falado entre um pedido e outro
+
+
+def _voice_unbind() -> None:
+    _VOICE["first"] = _VOICE["on_intent"] = _VOICE["on_final"] = None
+    _VOICE["collecting"] = False
+
+
+async def _voice_next(args, cfg: Config, decider, brain, out):
+    """O próximo pedido no modo contínuo: o primeiro da fila, ou a próxima fala."""
+    first: asyncio.Future = asyncio.get_running_loop().create_future()
+    queued = _QUEUE.pop(0) if _QUEUE else None
+    mine: list[str] = []  # a fala (prévia, completa ou da fila) que iniciou ESTE pedido
+    parts: list[str] = []  # o pedido, trecho a trecho, enquanto a pessoa ainda está falando
+    collecting = True
+
+    def open_request(text: str) -> None:
+        mine.append(text)
+        parts.append(text)
+        _VOICE["collecting"] = True
+        first.set_result(text)
+
+    def on_intent(text: str) -> None:
+        if _CONFIRM["future"] is not None and _confirm_answer(text) is not None:
+            return
+        if first.done():
+            return  # o on_final decide: mais um trecho do pedido, fila, parar ou encerrar
+        out(f"voice intent: {text!r}")
+        brain.task_from_partial = True
+        _VOICE["partial_pending"] = (text, time.monotonic())
+        open_request(text)
+
+    def on_final(text: str) -> None:
+        out(f"voice final: {text!r}")
+        if _voice_answer(text):
+            return
+        started_by = _take_pending(text)
+        if started_by is not None:
+            if mine and started_by == mine[0]:
+                if collecting and parts and parts[0] == started_by:
+                    parts[0] = text  # a prévia que abriu o pedido, agora completa
+                elif not collecting:
+                    brain.add_utterance(text)
+            return  # senão: fim da frase de um pedido anterior, já executado
+        if collecting:
+            if not first.done():
+                # A fala começou durante a tarefa anterior e só terminou agora: a
+                # prévia foi para o pedido antigo, então é a frase completa que abre este.
+                open_request(text)
+            else:
+                parts.append(text)  # a pessoa continuou depois de uma pausa: mesmo pedido
+        elif _is_cancel_phrase(text):
+            out("voice: parar pedido; interrompendo só esta tarefa")
+            brain.killswitch.trigger("tarefa interrompida por voz")
+        elif _is_stop_phrase(text):
+            # "Jarvis, encerrar" no meio de uma tarefa: para a tarefa e fecha.
+            _QUEUE.insert(0, text)
+            out("voice: encerrar pedido durante a tarefa; parando")
+            brain.killswitch.trigger("encerrado por voz")
+        else:
+            _queue_add(text)
+            out(f"voice: na fila ({len(_QUEUE)}), roda depois desta tarefa: {_QUEUE[-1]!r}")
+
+    brain._voice_task = None  # type: ignore[attr-defined]  # o microfone não é deste pedido: não cancelar no fim
+    _VOICE["first"], _VOICE["on_intent"], _VOICE["on_final"] = first, on_intent, on_final
+    worker = _VOICE["worker"]
+    if worker is None or worker.done():
+        await _voice_start(args, cfg, decider, brain, out, session=True)
+    elif _VOICE["pipe"] is not None:
+        _VOICE["pipe"].decider = decider
+    if queued is not None:
+        # O primeiro da fila abre o pedido como qualquer fala: se a pessoa ainda
+        # estiver no meio da frase, o resto é juntado antes de começar.
+        out(f"voice (fila): {queued!r}")
+        open_request(queued)
+    await first
+    # O pedido só começa quando a pessoa parou de falar: o que vier depois de
+    # uma pausa curta é o resto da mesma frase, não outro pedido. Enquanto ela
+    # fala (ou a fala é transcrita) não há prazo de 15 s; o teto é de 60 s.
+    waited = time.monotonic()
+    while time.monotonic() - waited < 60.0:
+        quiet = _silence_s()
+        if quiet is not None and (quiet >= _pause_for(" ".join(parts)) or time.monotonic() - waited > 15.0):
+            break
+        await asyncio.sleep(0.05)
+    collecting = _VOICE["collecting"] = False
+    if len(parts) > 1:
+        out(f"voice: pedido em {len(parts)} trechos, juntados")
+    return " ".join(parts)
+
+
+def _is_fragment(text: str) -> bool:
+    """Um pedaço solto de frase ("Coloca", "que já"): uma ou duas palavras, sem
+    ponto final, e que não é um comando de voz do próprio assistente."""
+    words = _plain_words(text)
+    if len(words) > 2 or text.rstrip().endswith((".", "?", "!")):
+        return False
+    if _split_wake(text)[0] and _wake_word():
+        return False
+    return not (_is_stop_phrase(text) or _is_cancel_phrase(text) or _is_sleep_phrase(text))
+
+
+async def _voice_start(args, cfg: Config, decider, brain, out, session: bool = False):
     """Start the voice pipeline; return the first utterance addressed to us
-    (possibly a partial, before the user finished speaking)."""
+    (possibly a partial, before the user finished speaking).
+
+    `session` (ajuste local): o microfone persistente do modo contínuo. As falas
+    saem pelos trampolins de _VOICE e a função volta assim que ele está ligado."""
     from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
     from .audio.stt import missing_key
     from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
@@ -1138,6 +2071,13 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             f"speech-to-text: your model {cfg.provider} runs on this computer, so voice is not sent to a hosted "
             "service. Pass --stt with a speech model on this computer (parakeet:v3) or the hosted one you want."
         )
+    # Ajuste local: carrega o modelo de voz local já agora, em segundo plano,
+    # enquanto o microfone espera a fala (o `serve` já fazia isso; o `run` só
+    # carregava depois que a pessoa terminava de falar, uns 5 a 8 s de espera).
+    from .audio import local_speech
+
+    if local_speech.is_local(cfg.stt):
+        local_speech.preload(cfg.stt)
     try:
         stt = make_stt(cfg.stt, cfg)
     except ValueError as exc:  # unknown spec, or a local STT URL that is not loopback
@@ -1150,9 +2090,11 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
             f"No key for speech to text {stt.name}, so nothing was recorded. Set "
             f"{KEY_ENV_FOR.get(vendor, 'an API key for ' + vendor)}, pick another --stt, or run freefall doctor."
         )
-    first: asyncio.Future = asyncio.get_running_loop().create_future()
+    first = _FirstProxy() if session else asyncio.get_running_loop().create_future()  # Ajuste local
 
     def on_intent(text: str) -> None:
+        if _CONFIRM["future"] is not None and _confirm_answer(text) is not None:
+            return  # Ajuste local: resposta a um "confirma?"; o on_final entrega
         out(f"voice intent: {text!r}")
         brain.task_from_partial = True
         if not first.done():
@@ -1160,15 +2102,18 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
     def on_final(text: str) -> None:
         out(f"voice final: {text!r}")
+        if _voice_answer(text):  # Ajuste local: "confirma"/"cancela" respondem à trava de segurança
+            return
         brain.add_utterance(text)
 
     pipe = VoicePipeline(
         stt,
         decider,
         partial_every_s=cfg.partial_every_s,
-        on_intent=on_intent,
-        on_final=on_final,
+        on_intent=_tramp_intent if session else on_intent,  # Ajuste local
+        on_final=_tramp_final if session else on_final,  # Ajuste local
         early=early_enabled(cfg),
+        wake_gate=_wake_gate if _wake_word() else None,  # Ajuste local
     )
     source = wav_chunks(args.voice_file, realtime=True) if args.voice_file else mic_chunks()
     out(f"voice: {'file ' + args.voice_file if args.voice_file else 'microphone'} -> VAD -> {stt.name}")
@@ -1220,6 +2165,10 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
                     first.set_result(None)
 
     worker = asyncio.create_task(run_pipe())
+    if session:  # Ajuste local: microfone persistente do modo contínuo
+        _VOICE["worker"], _VOICE["pipe"] = worker, pipe
+        _VOICE["ready"] = asyncio.create_task(_ready_notice(cfg, out))
+        return None
     brain._voice_task = worker  # type: ignore[attr-defined]
     try:
         return await first
@@ -1227,6 +2176,81 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
         raise
+
+
+_SINGLE: dict = {"handle": None}
+
+
+def _single_instance(args) -> bool:
+    """Ajuste local: dois assistentes abertos (o da inicialização do Windows e
+    outro pelo atalho) ouviriam o mesmo microfone e fariam cada ação duas vezes.
+    Um mutex do Windows com nome fixo; o sistema o solta quando o processo acaba."""
+    if sys.platform != "win32" or not getattr(args, "live", False):
+        return True
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, 0, "Local\\FreefallJarvisLive")
+    if handle and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return False
+    _SINGLE["handle"] = handle  # fica vivo até o processo terminar
+    return True
+
+
+async def _continuous(args, cfg: Config) -> int:
+    """Ajuste local (modo contínuo): um pedido depois do outro. Devolve 0 quando
+    encerrado por voz, 2 em erro de configuração, 1 depois de três falhas seguidas."""
+    from .providers._http import aclose_all
+
+    failures = 0
+    name = os.environ.get("FREEFALL_ASSISTANT_NAME", "Freefall")
+    if not _single_instance(args):
+        print(f"\nO {name} já está aberto em outra janela (veja a barra de tarefas). Esta cópia vai fechar.")
+        return 2
+    if _speak_mode():
+        import threading
+
+        threading.Thread(target=_speak_prepare, daemon=True).start()  # a voz já fica pronta para a primeira fala
+    try:
+        while True:
+            code = await _run_async(args, cfg)
+            if code == 10:
+                print("\nEncerrado por voz.")
+                return 0
+            if code == 2:
+                return 2
+            if code == 11:  # fala ignorada (sem a palavra de ativação) ou só "Jarvis": volta a ouvir
+                continue
+            if _WAKE["armed_at"] != _ASLEEP:
+                _WAKE["armed_at"] = time.monotonic()  # o prazo de "acordado" conta a partir do fim da tarefa
+            failures = 0 if code == 0 else failures + 1
+            if failures >= 3 and not _QUEUE:
+                print("\nTrês falhas seguidas; encerrando.")
+                return 1
+            if _QUEUE:
+                print(f"\n--- {name}: próximo da fila ({len(_QUEUE)}) ---\n", flush=True)
+            else:
+                print(f"\n--- {name}: pronto para o próximo pedido ---\n", flush=True)
+    finally:
+        worker, _VOICE["worker"], _VOICE["pipe"] = _VOICE["worker"], None, None
+        ready, _VOICE["ready"] = _VOICE.get("ready"), None
+        if ready is not None:
+            ready.cancel()
+        _voice_unbind()
+        _QUEUE.clear()
+        _RECENT.clear()
+        _tts_stop()
+        # Ajuste local: fecha o ajudante de elementos (um só para a sessão inteira).
+        from .act.uia_win import close_shared as _uia_close
+
+        _uia_close()
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        await aclose_all()
 
 
 def cmd_run(args) -> int:
@@ -1275,6 +2299,15 @@ def cmd_run(args) -> int:
     from .safety.acting import AgentActing
 
     try:
+        if os.environ.get("FREEFALL_CONTINUOUS") == "1" and (args.voice or args.voice_file):
+            # Ajuste local (modo contínuo): um pedido depois do outro no mesmo
+            # processo, então o modelo de voz só carrega uma vez. Cada pedido
+            # ganha captura, cérebro e registro novos, como num `run` separado.
+            # Para: frase de encerramento (código 10), erro de configuração (2),
+            # três falhas seguidas ou Ctrl+C.
+            # O laço roda dentro de um único asyncio.run (_continuous), para o
+            # microfone e as conexões continuarem abertos entre os pedidos.
+            return asyncio.run(_continuous(args, cfg))
         return asyncio.run(_run_async(args, cfg))
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")

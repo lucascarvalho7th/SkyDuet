@@ -1,0 +1,8 @@
+# Ajuste local (Jarvis): o Git para Windows vem com core.autocrlf=true; sem isto um
+# checkout nesta maquina converteria todos os arquivos para CRLF.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.wav binary
+*.ico binary
+*.icns binary
