@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os  # Ajuste local (FREEFALL_ASSISTANT_NAME)
 import re
 
 from ..commands import MAX_STROKE_POINTS, MAX_STROKES_PER_TURN
@@ -120,7 +121,24 @@ _PROMPTS = {
 
 
 def _platform_prompt(platform: str | None = None) -> str:
-    return _PROMPTS[resolve_platform(platform)]
+    text = _PROMPTS[resolve_platform(platform)]
+    # Ajuste local: FREEFALL_ASSISTANT_NAME (ex.: "Jarvis") muda o nome com que o
+    # modelo se apresenta; o usuário fala português, então as falas vêm em português.
+    name = os.environ.get("FREEFALL_ASSISTANT_NAME", "").strip()
+    if name:
+        text = text.replace("You are Freefall,", f"You are {name},", 1) + (
+            f"\nThe user calls you {name}. When you talk to the user (say, answer, ask), write in Brazilian Portuguese.\n"
+            "Write only command lines: no explanations before them, no XML or tool-call tags "
+            "(no <invoke>, no </function_calls>), no code fences.\n"
+            "In 'User said', the lines before the last one are earlier requests that were already handled: "
+            "use them only to understand what 'it', 'that window' or 'that tab' refers to, never do them again. "
+            "Keyboard input (press, type) goes to whichever window has focus, which may be another app than the "
+            "one you mean: before a shortcut or typing, click inside the target window (or its taskbar button) "
+            "unless your previous command already focused it.\n"
+            "Do only the Task. When an earlier line ends with (you asked the user: \"...\"), the Task may be the "
+            "user's answer to that question: then finish that earlier request using the answer.\n"
+        )
+    return text
 
 
 SYSTEM_PROMPT = _platform_prompt()
@@ -343,7 +361,14 @@ def build_context(
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
         unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows
-        screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
+        if d.display_id == 0 and local_platform() == "windows":
+            # Ajuste local (--display -1): a imagem junta todos os monitores.
+            screen += (
+                f" of ALL monitors side by side ({d.width_pt:.0f}x{d.height_pt:.0f} {unit}); "
+                "black areas are outside every monitor, never click there"
+            )
+        else:
+            screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
     screen += f", captured at t={frame.t:.2f}s"
     if grid:
         screen += "; write every X Y on the 0-1000 grid"

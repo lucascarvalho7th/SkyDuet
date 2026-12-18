@@ -87,11 +87,29 @@ class VoicePipeline:
     had_final_decision_failure: bool = field(default=False, init=False)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # Ajuste local: True quando a fala contém a palavra de ativação (ou ela acabou de ser dita).
+    wake_gate: Callable[[str], int] | None = None
+    # Ajuste local: a pessoa está falando agora? Quando a fala atual começou e
+    # quando a última terminou (time.monotonic). O modo contínuo usa isso para
+    # juntar num pedido só as partes de uma frase dita com pausas.
+    speaking: bool = field(default=False, init=False)
+    finalizing: bool = field(default=False, init=False)  # a fala acabou e está sendo transcrita
+    utt_start: float = field(default=0.0, init=False)
+    utt_end: float = field(default=0.0, init=False)
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
         same call and return the smaller of the two probabilities, so we only
         act early once the request itself is already clear."""
+        if self.wake_gate is not None:
+            # Ajuste local (palavra de ativação): sem "Jarvis" a fala é ignorada
+            # aqui mesmo, sem ir para a internet. Com ela, a frase final já conta
+            # como dirigida ao assistente (economiza a consulta ao decisor).
+            gate = self.wake_gate(text)  # 0: ignora; 1: acordado, decisor confere; 2: disse o nome
+            if not gate:
+                return 0.0, 0.0
+            if gate == 2 and not partial:
+                return 1.0, 0.0
         if self.decider is None:
             return 1.0, 0.0
         questions = [dq.addressed_to_agent()]
@@ -147,6 +165,8 @@ class VoicePipeline:
 
         async def finish_utterance(pcm: bytes, rate: int) -> None:
             nonlocal pending, accept_partials, early
+            # Ajuste local: a fala acabou e está sendo transcrita (ver `speaking` acima).
+            self.speaking, self.finalizing, self.utt_end = False, True, time.monotonic()
             # A recognizer or decider may still return a result when cancelled.
             accept_partials = False
             # Stop unpublished partials. An intent callback that already
@@ -159,7 +179,10 @@ class VoicePipeline:
                     await asyncio.gather(pending, return_exceptions=True)
                 pending = None
             current, early = early, None
-            await self._final(pcm, rate, start, current)
+            try:
+                await self._final(pcm, rate, start, current)
+            finally:
+                self.finalizing = False  # Ajuste local
             self._fired = False
 
         try:
@@ -175,6 +198,7 @@ class VoicePipeline:
                 fed = False
                 for ev in vad.feed(pcm, emit_speech=partial_due):
                     if ev.kind == "start":
+                        self.speaking, self.utt_start = True, time.monotonic()  # Ajuste local
                         if self.early:
                             # Starts from the floor the VAD has learned, so a
                             # fan heard before the request is not taken for voice.

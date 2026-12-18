@@ -1,3 +1,5 @@
+> **SkyDuet** é uma versão personalizada do [Freefall](https://github.com/walidboulanouar/freefall) (MIT): um assistente de voz em português para Windows, o "Jarvis". O que muda, como usar e os avisos de segurança estão em [SKYDUET.md](SKYDUET.md). O restante deste arquivo é o README original do Freefall.
+
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/freefall-logo-dark.png">

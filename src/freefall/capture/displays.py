@@ -71,10 +71,21 @@ def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None
 
 
 def pick_display(index: int = 0) -> DisplayGeometry:
-    """index 0 = display under the cursor; 1..N = sorted list (main first)."""
+    """index 0 = display under the cursor; 1..N = sorted list (main first);
+    -1 = every display at once (ajuste local, só Windows)."""
     displays = list_displays()
     if not displays:
         raise RuntimeError("no active display: the screen is asleep or locked, wake it and retry")
+    if index == -1 and sys.platform == "win32":
+        # Ajuste local: um retângulo que cobre todos os monitores. O Windows
+        # usa pixels físicos globais (escala 1), então a captura (mss) e os
+        # cliques usam as mesmas coordenadas; o que fica fora de qualquer
+        # monitor aparece preto na imagem.
+        left = min(d.x for d in displays)
+        top = min(d.y for d in displays)
+        right = max(d.x + d.width_pt for d in displays)
+        bottom = max(d.y + d.height_pt for d in displays)
+        return DisplayGeometry(0, left, top, right - left, bottom - top, 1.0, True)
     if index > 0:
         return displays[min(index, len(displays)) - 1]
     x, y = cursor_position()

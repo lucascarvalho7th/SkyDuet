@@ -17,8 +17,15 @@ path = "src/main.rs"
 name = "freefall-fixture"
 path = "src/bin/fixture.rs"
 
+# Ajuste local (Jarvis): ajudante de UI Automation para o laço de voz em Python
+# (tabela de elementos e press/focus por linhas JSON). Veja src/bin/uia.rs.
+[[bin]]
+name = "freefall-uia"
+path = "src/bin/uia.rs"
+
 [dependencies]
 freefall-client-core.workspace = true
+serde_json.workspace = true  # Ajuste local: usado só por src/bin/uia.rs
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.

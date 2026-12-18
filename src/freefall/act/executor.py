@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace as _replace  # Ajuste local: `type #N` vira um `type` comum
 from dataclasses import dataclass, field
 from typing import Callable
 
 from ..clock import SessionClock
 from ..commands import ELEMENT_VERBS, Command
+from ..safety.gate import TEXT_INPUT_ROLES  # Ajuste local: `type #N` só em elemento que aceita texto
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+# Ajuste local: começo do erro quando um foco pelo ajudante não foi confirmado
+# (o mesmo código que o ajudante freefall-uia e o cliente original usam).
+AX_FOCUS_UNCONFIRMED = "ax_focus_failed"
 
 
 def type_refusal(n: int, limit: int) -> str | None:
@@ -44,7 +49,15 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(
+        self,
+        backend,
+        clock: SessionClock,
+        killswitch: KillSwitch | None = None,
+        live: bool = False,
+        elements=None,  # Ajuste local: quem executa `press #N` / `focus #N` (act/uia_win.py UiaHelper)
+    ):
+        self.elements = elements  # Ajuste local
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
@@ -59,6 +72,9 @@ class Executor:
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
+            if self.elements is not None:
+                # Ajuste local: no Windows o ajudante freefall-uia age no elemento.
+                return await self._execute_element(cmd, res)
             # Only a client that sent the element table can act on its ids.
             res.error = "element commands need a client with an element table"
             return res
@@ -96,6 +112,81 @@ class Executor:
             self.release_all()
         res.posted_t = self.clock.now()
         res.injected = self.live and res.error is None
+        return res
+
+    async def _execute_element(self, cmd: Command, res: ExecResult) -> ExecResult:
+        """Ajuste local: `press #N` e `focus #N` vão para o ajudante de UI
+        Automation (sem ponteiro); `type #N "texto"` foca o campo pelo ajudante
+        e digita pelo teclado de sempre (ValuePattern.SetValue não gera eventos
+        de tecla, e campos de páginas web o ignoram). Em dry-run nada é enviado."""
+        if not self.live:
+            res.posted_t = self.clock.now()
+            return res
+        if self.killswitch.stopped:
+            res.error = "stopped by kill switch"
+            return res
+        table, n = cmd.args.get("table"), cmd.args.get("el")
+        if not isinstance(table, str) or not isinstance(n, int):
+            res.error = "no element table"
+            return res
+        if cmd.verb == "el_type":
+            # Como no cliente original ("element takes no text"): digitar com o
+            # foco num botão, numa linha ou num link aciona atalhos do diálogo
+            # (a letra sublinhada) em vez de escrever. Recusa antes de focar.
+            el = cmd.args.get("element")
+            role = str(el.get("role") or "") if isinstance(el, dict) else ""
+            if role not in TEXT_INPUT_ROLES:
+                res.error = (
+                    f"type #{n} refused: element #{n} is a {role or 'unknown element'}, not a text field. "
+                    f"Nothing was focused or typed. Use press #{n} to press it, or pick a field, "
+                    "combobox or document element (or click the text box and use a plain type line)."
+                )
+                return res
+        text = cmd.args.get("text", "") if cmd.verb == "el_type" else ""
+        limit = getattr(self.backend, "max_type_chars", None)
+        if cmd.verb == "el_type" and limit is not None:
+            res.error = type_refusal(len(text), limit)  # antes de focar: nada pela metade
+            if res.error:
+                return res
+        action = "press" if cmd.verb == "el_press" else "focus"
+        try:
+            reply = await self.elements.act(table, n, action, cmd.args.get("element"))
+        except Exception as exc:
+            reply = {"error": f"element helper failed: {exc}"}
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            res.error = str((reply or {}).get("error") or "element helper gave no answer")
+            res.posted_t = self.clock.now()
+            return res
+        if action == "focus" and reply.get("focused") is not True:
+            # O ajudante só manda "focused": true depois de conferir que o foco
+            # do teclado está no elemento. Sem isso (ajudante antigo, resposta
+            # estranha) as teclas iriam para o que já tinha foco: não digita.
+            res.error = (
+                f"{AX_FOCUS_UNCONFIRMED}: the helper did not confirm that element #{n} took keyboard focus. "
+                "Nothing was typed. Click it by coordinates, then use a plain type line."
+            )
+            res.posted_t = self.clock.now()
+            return res
+        if cmd.verb == "el_type" and text:
+            await asyncio.sleep(0.05)  # o foco chega ao campo antes da primeira tecla
+            if self.killswitch.stopped:
+                res.error = "stopped by kill switch"
+                res.posted_t = self.clock.now()
+                return res
+            typed = ExecResult(_replace(cmd, verb="type", args={"text": text}))
+            try:
+                typed.events = plan_events(typed.command, None, deepcopy(self.held))
+                await self._post_events(typed)
+            except Exception as exc:
+                typed.error = typed.error or str(exc)
+            except BaseException:
+                self.release_all()
+                raise
+            res.events, res.error = typed.events, typed.error
+            if res.error:
+                self.release_all()
+        res.posted_t = self.clock.now()
+        res.injected = res.error is None
         return res
 
     async def _post_events(self, res: ExecResult) -> None:

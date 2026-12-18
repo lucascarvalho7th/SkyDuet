@@ -56,6 +56,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import math
+import os  # Ajuste local: FREEFALL_ELEMENT_NAME_CHECK
 import re
 import time
 import unicodedata
@@ -75,6 +76,7 @@ from ..commands import (
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
 from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from ..decide.local import strip_marks  # Ajuste local: nomes de controle sem acento (extra_risky_name)
 from ..platforms import resolve_platform
 from ..types import Frame
 from .terminal import ask_line
@@ -1815,6 +1817,67 @@ def plain_line(text: str) -> bool:
     return not has_line_break(text) and not any(unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
 
 
+# Ajuste local: palavras de risco em português que a lista de `risky` não tem,
+# as que um escritório de contabilidade encontra em botões que não têm volta
+# (transmitir declaração, emitir nota, assinar, estornar...). Palavra inteira,
+# sobre o nome já sem acento e em minúsculas (`_fold_name`), por isso sem
+# acento aqui. Só verbos de ação: o substantivo (protocolo, assinatura,
+# autorização, aprovação, quitação) e o que só lê ou monta um documento
+# (consultar, visualizar, imprimir, gerar guia, baixar arquivo) não entram.
+# "Cancelar" e "Baixar" sozinhos também não: só com o que cancelam ou baixam.
+_EXTRA_RISKY_NAME = re.compile(
+    r"\b(?:"
+    r"delet(?:ar|a|e|ou)"
+    r"|exclui|apaga|remova|transfere"  # formas que `risky` não tem
+    r"|transmit(?:ir|e|a)"
+    r"|emit(?:ir|e|a)"
+    r"|protocol(?:ar|a|e)"
+    r"|assin(?:ar|a|e)"
+    r"|autoriz(?:ar|a|e)"
+    r"|estorn(?:ar|a|e)"
+    r"|quit(?:ar|a)"
+    r"|aprov(?:ar|a|e)"
+    r"|finaliz(?:ar|a|e)"
+    r"|descart(?:ar|a|e)"
+    r"|cancel(?:ar|a|e)\s+(?:a\s+|o\s+)?"
+    r"(?:notas?|nf|nfs|nfe|nfse|nfce|cte|mdfe|boletos?|pedidos?|titulos?|lancamentos?|documentos?|guias?)"
+    r"|baix(?:ar|a|e)\s+(?:a\s+|o\s+|as\s+|os\s+)?(?:titulos?|parcelas?|duplicatas?)"
+    r"|dar\s+baixa"
+    r")\b"
+)
+
+
+def _fold_name(text: str) -> str:
+    """Ajuste local: o nome como `_EXTRA_RISKY_NAME` o lê: normalizado, sem
+    acento ("Lançamento" -> "lancamento") e com `_` como espaço."""
+    return strip_marks(normalize(text)).replace("_", " ")
+
+
+def extra_risky_name(text: str) -> bool:
+    """Ajuste local: o nome traz uma palavra de `_EXTRA_RISKY_NAME`, ou uma
+    das palavras de FREEFALL_RISKY_NAMES (separadas por vírgula, palavra ou
+    expressão inteira, sem diferença de acento ou maiúscula)."""
+    folded = _fold_name(text)
+    if _EXTRA_RISKY_NAME.search(folded):
+        return True
+    for word in os.environ.get("FREEFALL_RISKY_NAMES", "").split(","):
+        w = " ".join(_fold_name(word).split())
+        if w and re.search(rf"(?<!\w){re.escape(w)}(?!\w)", " ".join(folded.split())):
+            return True
+    return False
+
+
+def element_name_check_on() -> bool:
+    """Ajuste local: FREEFALL_ELEMENT_NAME_CHECK=1 pede confirmação quando o
+    NOME do controle diz enviar, excluir, pagar, transmitir... mesmo com a
+    nota de risco desligada (FREEFALL_RISK_CHECK=off). Vale para `press #N`
+    (`rule_check`), para um clique por coordenadas (click / double) que cai
+    dentro de um elemento da tabela do turno e para Return ou Espaço com o
+    foco planejado num controle que não é campo de texto (`name_check`,
+    chamado em `assess`, que é quem recebe os `targets`)."""
+    return os.environ.get("FREEFALL_ELEMENT_NAME_CHECK") == "1"
+
+
 @dataclass
 class Verdict:
     action: str  # allow | confirm | deny
@@ -2009,6 +2072,12 @@ class SafetyGate:
                     v = self._combo(self.held_keys(held) | {typed_key(ch)})
                     if v is not None:
                         return v
+        if cmd.verb == "el_press" and element_name_check_on():
+            # Ajuste local: o mesmo piso de nome que `assess` aplica depois da
+            # nota de risco (`floor`), aqui como regra: vale com mode="off".
+            why = self.name_floor(cmd)
+            if why:
+                return Verdict("confirm", why)
         keys = self.keys_down(cmd, held)
         if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
             # A combo fires once a non-modifier key is down with it: holding
@@ -2070,6 +2139,49 @@ class SafetyGate:
             if dialog and risky(dialog) and not BACKS_OUT.match(element_name(el)):
                 return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
         return ""
+
+    @staticmethod
+    def name_floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
+        """Ajuste local: `floor` mais as palavras locais (`extra_risky_name`),
+        no nome do alvo ou no texto do diálogo em que ele está (menos nos
+        botões que desistem: Cancelar, Não). Por que pedir confirmação, ou ""."""
+        why = SafetyGate.floor(cmd, under, targets)
+        if why:
+            return why
+        if under and extra_risky_name(under):
+            return f"target is {under}"
+        for el in SafetyGate._elements(cmd, targets):
+            if any(extra_risky_name(n) for n in element_names(el)):
+                return f"target is {element_describe(el)}"
+            dialog = element_dialog(el)
+            if dialog and extra_risky_name(dialog) and not BACKS_OUT.match(element_name(el)):
+                return f"target is {element_describe(el)} in dialog {quote(dialog[:80])}"
+        return ""
+
+    def name_check(self, cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> Verdict | None:
+        """Ajuste local (FREEFALL_ELEMENT_NAME_CHECK=1): o piso de nome de
+        `press #N` para os outros caminhos que apertam o mesmo controle.
+
+        - click / double por coordenadas: o elemento da tabela do turno sob o
+          ponto (`targets`, `under`), qualquer que seja o papel, como `press #N`.
+        - press / hold de Return ou Espaço: o controle com o foco planejado
+          (`focus #N` antes), menos campos de texto: digitar num campo não
+          passa a pedir confirmação a cada Return só pelo nome do campo.
+
+        Sem elemento conhecido não pergunta nada: com a nota de risco
+        desligada, um clique fora da tabela segue como antes."""
+        if not element_name_check_on():
+            return None
+        if cmd.verb in ("click", "double"):
+            why = self.name_floor(cmd, under, targets)
+        elif is_focus_key(cmd):
+            pressed = [
+                el for el in targets if isinstance(el, dict) and str(el.get("role") or "") not in TEXT_INPUT_ROLES
+            ]
+            why = self.name_floor(cmd, "", pressed) if pressed else ""
+        else:
+            why = ""
+        return Verdict("confirm", why) if why else None
 
     @staticmethod
     def fast_field(el: object) -> bool:
@@ -2190,6 +2302,11 @@ class SafetyGate:
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if v is None:
+            # Ajuste local: o piso de nome de `press #N` também para o clique
+            # por coordenadas e para Return/Espaço no controle com foco. Fica
+            # aqui, e não em `rule_check`, porque só `assess` recebe `targets`.
+            v = self.name_check(cmd, under, targets)
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:

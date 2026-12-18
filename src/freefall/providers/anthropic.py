@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
@@ -26,6 +27,11 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
+    # Ajuste local: FREEFALL_ANTHROPIC_EFFORT=low|medium|high|xhigh|max define quanto
+    # o modelo "pensa" antes de responder (menos esforço = resposta mais rápida).
+    effort = os.environ.get("FREEFALL_ANTHROPIC_EFFORT", "").strip().lower()
+    if effort in {"low", "medium", "high", "xhigh", "max"}:
+        payload["output_config"] = {"effort": effort}
     if system:
         payload["system"] = system
     return payload
