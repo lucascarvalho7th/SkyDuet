@@ -1,5 +1,5 @@
 # Extras do Jarvis (voz neural). Instalar com: .venv\Scripts\python.exe -m pip install -r requirements-jarvis.txt
 # edge-tts: vozes neurais da Microsoft (o texto falado vai para os servidores dela).
 # miniaudio: decodifica o MP3 recebido para tocar com o sounddevice.
-edge-tts>=7.4
-miniaudio>=1.70
+edge-tts>=7.4.2
+miniaudio>=1.73
